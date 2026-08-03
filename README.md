@@ -28,6 +28,25 @@ integration (`Bonnie.setup!(Val(:oxygen))`, package extension) and
 bring-your-own-router, session lifecycle (TTL sweeping +
 soft-close/reconnect via Bonito's `CleanupPolicy`).
 
+## Tests
+
+```sh
+julia --project=. -e 'import Pkg; Pkg.test()'          # unit, canary, Oxygen, smoke
+```
+
+The browser end-to-end suite is opt-in and drives the `examples/` servers
+through [Playwright.jl](https://github.com/frankier/playwright-julia):
+
+```sh
+julia -e 'import Pkg; Pkg.add(url="https://github.com/frankier/playwright-julia")
+          using Playwright; Playwright.install()'    # driver + browsers, once
+BONNIE_E2E=1 julia --project=. -e 'import Pkg; Pkg.test()'
+```
+
+`BONNIE_E2E_BROWSER=firefox` swaps the engine (the lane that can see the
+WGLMakie slow-script kill), `BONNIE_E2E_WGLMAKIE=1` adds the WGLMakie example,
+and `BONNIE_E2E_ARTIFACTS=<dir>` writes a screenshot per page.
+
 Status: pre-release. Bonito is pinned tightly (canary tests cover the
 non-public embedding surface); Oxygen support currently requires the HTTP 2.x
 fork branch declared in `[sources]`.

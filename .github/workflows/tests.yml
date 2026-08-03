@@ -63,20 +63,45 @@ jobs:
       - name: Run WGLMakie canary
         run: julia --project=examples/wglmakie test/test_wglmakie.jl
 
-  # Browser end-to-end: drive the examples in headless Chrome (preinstalled
-  # on ubuntu runners), including the WGLMakie canvas.
+  # Browser end-to-end: drive the examples through Playwright.jl, including the
+  # WGLMakie canvas. Both engines run: Firefox is the lane that can see the
+  # slow-script kill of WGLMakie's first frame, which Chromium cannot.
   test-e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox]
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1'
       - uses: julia-actions/cache@v2
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}
       - name: Instantiate WGLMakie environment
         run: julia --project=examples/wglmakie -e 'import Pkg; Pkg.instantiate()'
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Install Playwright driver and browsers
+        run: |
+          julia --project=. -e '
+            import Pkg; Pkg.activate(; temp = true)
+            Pkg.add(url = "https://github.com/frankier/playwright-julia")
+            using Playwright; Playwright.install()'
       - uses: julia-actions/julia-runtest@v1
         env:
           BONNIE_E2E: '1'
           BONNIE_E2E_WGLMAKIE: '1'
+          BONNIE_E2E_BROWSER: ${{ matrix.browser }}
+          BONNIE_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
+      - name: Upload failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots-${{ matrix.browser }}
+          path: e2e-artifacts/
+          if-no-files-found: ignore

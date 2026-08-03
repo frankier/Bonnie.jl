@@ -252,3 +252,29 @@ headless Chrome) + a local Documenter build.
   README.md added.
 
 All plan steps (1–7) complete.
+
+## Step 8: e2e on Playwright.jl — DONE (2026-08-03)
+
+`test/cdp.jl` (hand-rolled CDP over HTTP.jl websockets + JSON3) replaced by
+`test/browser.jl` on top of
+[Playwright.jl](https://github.com/frankier/playwright-julia), a test-only
+`[sources]` dep. JSON3 dropped from the test target.
+
+- **Same shape, less machinery.** `with_page` / `poll_js` keep their meaning;
+  `evaluate` is now public API. Browser launch, tab lifecycle and the
+  `Runtime.evaluate` reply loop are gone, along with `CHROME_BIN` probing —
+  Playwright installs and manages its own browsers.
+- **What the port gains:** a Firefox lane (`BONNIE_E2E_BROWSER=firefox`, with
+  `firefox_user_prefs` `dom.max_script_run_time=0`, the knob that lets a test
+  see the WGLMakie slow-script kill in `wgl_issue.md` — Chromium structurally
+  cannot); page-error and console-error reporting per page (a JS exception used
+  to be invisible unless it broke a polled assertion); screenshots on failure
+  via `BONNIE_E2E_ARTIFACTS`; real frame objects instead of same-origin
+  `contentDocument` traversal; per-test `BrowserContext` isolation.
+- **Assertions** are unchanged in substance: slider driving is now
+  `eval_on_selector` to set `value` + `dispatch_event("input")`, element
+  presence is `count(locator(...))` (`wait_count`), and the DOM read is
+  `inner_text(locator(page, "body"))`.
+- **CI**: the `test-e2e` job is a `[chromium, firefox]` matrix, caches
+  `~/.cache/ms-playwright`, runs `Playwright.install()` and uploads failure
+  screenshots.

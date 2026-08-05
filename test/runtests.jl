@@ -22,8 +22,10 @@ include("conftest.jl")
         include("test_wglmakie.jl")
     end
     include("test_smoke.jl")
-    # Browser e2e is opt-in: needs headless Chrome (BONNIE_E2E=1 enables,
-    # BONNIE_E2E_WGLMAKIE=1 additionally covers the WGLMakie example).
+    # Browser e2e is opt-in: needs Playwright's driver and browsers
+    # (`julia -e 'using Playwright; Playwright.install()'`, downloaded on first
+    # use otherwise). BONNIE_E2E=1 enables, BONNIE_E2E_WGLMAKIE=1 additionally
+    # covers the WGLMakie example, BONNIE_E2E_BROWSER picks chromium|firefox.
     if get(ENV, "BONNIE_E2E", "") == "1"
         include("test_e2e.jl")
     end

@@ -252,3 +252,71 @@ headless Chrome) + a local Documenter build.
   README.md added.
 
 All plan steps (1–7) complete.
+
+## Step 8: e2e on Playwright.jl — DONE (2026-08-03)
+
+`test/cdp.jl` (hand-rolled CDP over HTTP.jl websockets + JSON3) replaced by
+`test/browser.jl` on top of
+[Playwright.jl](https://github.com/frankier/playwright-julia), a test-only
+`[sources]` dep. JSON3 dropped from the test target.
+
+- **Same shape, less machinery.** `with_page` / `poll_js` keep their meaning;
+  `evaluate` is now public API. Browser launch, tab lifecycle and the
+  `Runtime.evaluate` reply loop are gone, along with `CHROME_BIN` probing —
+  Playwright installs and manages its own browsers.
+- **What the port gains:** a Firefox lane (`BONNIE_E2E_BROWSER=firefox`, with
+  `firefox_user_prefs` `dom.max_script_run_time=0`, the knob that lets a test
+  see the WGLMakie slow-script kill in `wgl_issue.md` — Chromium structurally
+  cannot); page-error and console-error reporting per page (a JS exception used
+  to be invisible unless it broke a polled assertion); screenshots on failure
+  via `BONNIE_E2E_ARTIFACTS`; real frame objects instead of same-origin
+  `contentDocument` traversal; per-test `BrowserContext` isolation.
+- **Assertions** are unchanged in substance: slider driving is now
+  `eval_on_selector` to set `value` + `dispatch_event("input")`, element
+  presence is `count(locator(...))` (`wait_count`), and the DOM read is
+  `inner_text(locator(page, "body"))`.
+- **CI**: the `test-e2e` job is a `[chromium, firefox]` matrix, caches
+  `~/.cache/ms-playwright`, runs `Playwright.install()` and uploads failure
+  screenshots.
+
+## Step 9: e2e on Playwright.jl M4 — DONE (2026-08-05)
+
+Step 8's port was written against Playwright.jl milestone 2, which could express
+the suite but had no waiting or assertion primitives, so `test/browser.jl` and
+`test/test_e2e.jl` hand-rolled them. Milestones 3 and 4 landed upstream — M4's
+"failure path" gaps were raised *by this port* — and this step deletes the
+workarounds they replace.
+
+- **Assertions retry in the browser.** `wait_count` and
+  `wait_for(() -> shows_seven(…))` become `expect(loc; to_have_count = n)` and
+  `expect(loc; to_contain_text = "7")`: one round trip instead of a Julia-side
+  poll, and a failure names the received value instead of being `false`.
+- **One timeout, set once.** `with_example_page` calls `set_default_timeout!`
+  (`BONNIE_E2E_TIMEOUT`, default 15 s) and `set_default_navigation_timeout!`
+  (60 s) on the context; every per-call `timeout = 2_000` / `15.0` literal is
+  gone except the WGLMakie cold-start override, which is deliberate.
+- **`drive_until` is gone.** It existed because driving before the Bonito
+  websocket is connected is a silent no-op, so the whole interaction was retried
+  blind. Bonito publishes the connection as `window.Bonito.can_send_to_julia()`,
+  so `bonito_ready` waits for it with `wait_for_function` — on a page or a
+  frame, since an iframe is its own document with its own connection. Each drive
+  now runs exactly once.
+- **The error taxonomy bites.** The blanket `catch err isa PlaywrightError` is
+  gone: a malformed selector surfaces immediately (`DriverError`, or an
+  `AssertionFailure` quoting the CSS parse error) instead of being swallowed for
+  30 s as "not yet". The one remaining retry, the `/probe` HTTP check, is
+  `retry_until(…; on_timeout = :false, on_error = :retry)` — `:false` keeps a
+  failure a `Fail` rather than an `Error` under stdlib `Test`, and `:retry` is
+  right for a server still warming up.
+- **The fixture is upstream's.** `with_page` and `report_diagnostics` are now
+  Playwright.jl API; Bonnie's copies are deleted. What is left in
+  `test/browser.jl` is Bonnie-specific: the engine choice, the shared launch
+  options, and `check_clean`, which turns page errors and console errors into
+  `@test` failures rather than warnings.
+- **One launch option set for both engines.** Options that mean nothing to the
+  engine being launched are ignored, not errors, so `launch_options(kind)` is
+  gone — but the `dom.max_script_run_time = 0` pref it carried stays
+  (`wgl_issue.md`).
+- **CI**: the e2e job installs only its matrix engine via Playwright.jl's
+  `bin/install.jl`, caches browsers under `PLAYWRIGHT_BROWSERS_PATH` in the
+  workspace, and keys that cache on the driver version.

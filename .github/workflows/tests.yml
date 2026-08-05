@@ -72,6 +72,8 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chromium, firefox]
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
@@ -79,19 +81,25 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v2
       - name: Cache Playwright browsers
+        id: browsers
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}
+          path: ${{ github.workspace }}/.playwright
+          # Keyed on the driver version, so a Playwright bump invalidates the
+          # cache instead of restoring browsers the new driver cannot use.
+          key: playwright-${{ runner.os }}-1.61.1-${{ matrix.browser }}
       - name: Instantiate WGLMakie environment
         run: julia --project=examples/wglmakie -e 'import Pkg; Pkg.instantiate()'
       - uses: julia-actions/julia-buildpkg@v1
+      # Playwright.jl is a test-only dep, so it is not loadable outside
+      # Pkg.test(); bin/install.jl is the standalone entry point, activating
+      # its own checkout. Only the engine this job drives is downloaded.
       - name: Install Playwright driver and browsers
+        if: steps.browsers.outputs.cache-hit != 'true'
         run: |
-          julia --project=. -e '
-            import Pkg; Pkg.activate(; temp = true)
-            Pkg.add(url = "https://github.com/frankier/playwright-julia")
-            using Playwright; Playwright.install()'
+          git clone --depth 1 https://github.com/frankier/playwright-julia \
+            "$RUNNER_TEMP/playwright-julia"
+          julia "$RUNNER_TEMP/playwright-julia/bin/install.jl" ${{ matrix.browser }}
       - uses: julia-actions/julia-runtest@v1
         env:
           BONNIE_E2E: '1'

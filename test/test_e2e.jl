@@ -9,87 +9,83 @@ include("browser.jl")
 
 spec_by_id(id) = only(filter(s -> s.id == id, EXAMPLE_SPECS))
 
+const SLIDER = "input[type=range]"
+
+sliders(target) = locator(target, SLIDER; strict = false)
+
+# Driving before the Bonito websocket is connected is a silent no-op. Bonito
+# publishes the connection on the document's window (`window.Bonito`), so the
+# suite waits for it rather than retrying a blind drive. `target` is a page or
+# a frame: an iframe is its own document with its own connection.
+bonito_ready(target) =
+    wait_for_function(target, "() => window.Bonito?.can_send_to_julia() === true")
+
 # Bonito's Slider is <input type=range> whose index Observable is notified from
 # an 'input' listener; setting the 7th index makes the value 7 for the
 # examples' 1:10 sliders. Playwright's fill() refuses range inputs, so set the
-# value directly and let dispatch_event fire the listener. `target` is a page or
-# a frame, so the same driver works inside an iframe.
-const SLIDER = "input[type=range]"
+# value and fire the listener ourselves — one round trip on the locator.
+drive_slider!(target) = evaluate(
+    first(sliders(target)),
+    "(el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }",
+    7,
+)
 
-function drive_slider!(target; timeout = 2_000)
-    eval_on_selector(target, SLIDER, "(el, v) => { el.value = v; }", 7; strict = false)
-    dispatch_event(first(locator(target, SLIDER; strict = false)), "input"; timeout)
-    return true
-end
-
-function click_button!(target; timeout = 2_000)
-    click(first(locator(target, "button"; strict = false)); timeout)
-    return true
-end
-
-# Driving before the Bonito websocket is connected is a silent no-op, so retry
-# the drive (the do-block) until `cond` — the server or the DOM — reflects it.
-# A drive that raises — the element is not in the DOM yet — is just another
-# not-yet.
-function drive_until(drive!, cond; timeout = 30.0)
-    return wait_for(; timeout) do
-        try
-            drive!() && cond()
-        catch err
-            err isa PlaywrightError || rethrow()
-            false
-        end
-    end
-end
+click_button!(target) = click(first(locator(target, "button"; strict = false)))
 
 # The server-side observable: the example's /probe route reports the value the
-# server received.
-probe(base) = String(HTTP.get("$base/probe"; retry = false).body)
+# server received. The predicate is an HTTP call against a server that may
+# still be warming up, so a throw is a not-yet rather than a broken test; and
+# `on_timeout = :false` keeps the failure a Fail rather than an Error.
+probes(base, want; timeout = e2e_timeout()) =
+    retry_until(; timeout, on_timeout = :false, on_error = :retry) do
+        want(String(HTTP.get("$base/probe"; retry = false).body))
+    end
 
 # The client-side observable: Bonito writes the value back into the label.
-shows_seven(target) = occursin("7", inner_text(locator(target, "body")))
+shows_seven(target) = expect(locator(target, "body"); to_contain_text = "7")
 
 @testset "e2e ($(e2e_browser()))" begin
     with_browser() do browser
         @testset "basic: slider roundtrip + probe" begin
             with_example(spec_by_id("basic")) do base
-                with_page(browser, "$base/") do page
-                    @test wait_count(page, SLIDER, 1)
+                with_example_page(browser, "$base/") do page
+                    expect(sliders(page); to_have_count = 1)
+                    bonito_ready(page)
+                    drive_slider!(page)
                     # server-side roundtrip: the probe sees the driven value
-                    @test drive_until(() -> probe(base) == "7") do
-                        drive_slider!(page)
-                    end
+                    @test probes(base, ==("7"))
                     # client-side roundtrip: the value label is updated by the server
-                    @test wait_for(() -> shows_seven(page))
+                    shows_seven(page)
                 end
             end
         end
 
         @testset "embed_raw: two fragments both connect" begin
             with_example(spec_by_id("embed_raw")) do base
-                with_page(browser, "$base/") do page
-                    @test wait_count(page, SLIDER, 2)
-                    @test drive_until(() -> shows_seven(page)) do
-                        drive_slider!(page)
-                    end
+                with_example_page(browser, "$base/") do page
+                    expect(sliders(page); to_have_count = 2)
+                    bonito_ready(page)
+                    drive_slider!(page)
+                    shows_seven(page)
                 end
             end
         end
 
         @testset "oxygen templates: fragment + iframe traversal" begin
             with_example(spec_by_id("oxygen_templates")) do base
-                with_page(browser, "$base/") do page
+                with_example_page(browser, "$base/") do page
                     # fragment app on the host page
-                    @test drive_until(() -> shows_seven(page)) do
-                        drive_slider!(page)
-                    end
+                    expect(sliders(page); to_have_count = 1)
+                    bonito_ready(page)
+                    drive_slider!(page)
+                    shows_seven(page)
                     # app inside the iframe, reached as a frame rather than
                     # through contentDocument (works cross-origin too)
                     frame = content_frame(frame_locator(page, "iframe"))
-                    @test wait_count(frame, SLIDER, 1)
-                    @test drive_until(() -> shows_seven(frame)) do
-                        drive_slider!(frame)
-                    end
+                    expect(sliders(frame); to_have_count = 1)
+                    bonito_ready(frame)
+                    drive_slider!(frame)
+                    shows_seven(frame)
                 end
             end
         end
@@ -97,11 +93,14 @@ shows_seven(target) = occursin("7", inner_text(locator(target, "body")))
         if get(ENV, "BONNIE_E2E_WGLMAKIE", "") == "1"
             @testset "wglmakie: button + canvas" begin
                 with_example(spec_by_id("wglmakie_streaming")) do base
-                    with_page(browser, "$base/") do page
-                        @test wait_count(page, "canvas", 1; timeout = 60)
-                        @test drive_until(() -> probe(base) != "0"; timeout = 60) do
-                            click_button!(page)
-                        end
+                    with_example_page(browser, "$base/") do page
+                        # The cold-start first paint genuinely takes ~40 s, so
+                        # this one assertion outlives the context default.
+                        expect(locator(page, "canvas"; strict = false);
+                               to_have_count = 1, timeout = 60_000)
+                        bonito_ready(page)
+                        click_button!(page)
+                        @test probes(base, !=("0"); timeout = 60_000)
                     end
                 end
             end

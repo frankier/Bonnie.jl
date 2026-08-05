@@ -38,14 +38,20 @@ The browser end-to-end suite is opt-in and drives the `examples/` servers
 through [Playwright.jl](https://github.com/frankier/playwright-julia):
 
 ```sh
-julia -e 'import Pkg; Pkg.add(url="https://github.com/frankier/playwright-julia")
-          using Playwright; Playwright.install()'    # driver + browsers, once
+git clone https://github.com/frankier/playwright-julia /tmp/playwright-julia
+julia /tmp/playwright-julia/bin/install.jl             # driver + browsers, once
 BONNIE_E2E=1 julia --project=. -e 'import Pkg; Pkg.test()'
 ```
 
+Playwright.jl is a test-only dependency, so it is not loadable outside
+`Pkg.test()`; `bin/install.jl` is its standalone entry point and takes an
+engine name (`chromium`, `firefox`) to install just one.
+
 `BONNIE_E2E_BROWSER=firefox` swaps the engine (the lane that can see the
 WGLMakie slow-script kill), `BONNIE_E2E_WGLMAKIE=1` adds the WGLMakie example,
-and `BONNIE_E2E_ARTIFACTS=<dir>` writes a screenshot per page.
+`BONNIE_E2E_TIMEOUT=<ms>` sets the budget every action and assertion inherits
+(default 15000), and `BONNIE_E2E_ARTIFACTS=<dir>` writes a screenshot, the
+console log and the page errors per page.
 
 Status: pre-release. Bonito is pinned tightly (canary tests cover the
 non-public embedding surface); Oxygen support currently requires the HTTP 2.x

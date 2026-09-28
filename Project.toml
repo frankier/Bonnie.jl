@@ -16,9 +16,6 @@ BonnieMakieExt = "WGLMakie"
 BonnieOxygenExt = "Oxygen"
 
 [sources]
-# Released Oxygen still caps HTTP at 1.x; this fork branch is the HTTP 2.x
-# port (Oxygen PR pending), co-installable with Bonnie's HTTP 2.4 compat.
-Oxygen = {url = "https://github.com/frankier/Oxygen.jl", rev = "http-2"}
 # Browser driver for the e2e suite (test-only); not registered yet.
 Playwright = {url = "https://github.com/frankier/playwright-julia"}
 
@@ -26,7 +23,7 @@ Playwright = {url = "https://github.com/frankier/playwright-julia"}
 Aqua = "0.8"
 Bonito = "5.1.0"
 HTTP = "2.6"
-Oxygen = "1.10"
+Oxygen = "1.11"
 Playwright = "0.1"
 Sockets = "1"
 Test = "1"

@@ -1,59 +1,61 @@
 module Bonnie
 
-using Bonito
+import Bonito
 using Bonito: AbstractAsset, AbstractAssetServer, App, FrontendConnection, Session,
     WebSocketHandler, @js_str
 using HTTP
 using HTTP: WebSockets
 using HTTP.WebSockets: WebSocket
+using URIs: URI, escapeuri, unescapeuri
+using Base.ScopedValues
 
-export EmbeddedConnection, EmbeddedAssetServer,
-    BonnieContext, BonnieRouter, MissingBonnieContext,
-    bonnie_middleware, bonnie_router_factory,
-    current_context, with_bonnie, get_native_app, url_path_for,
+export Embedding, TransportPolicy, PageHandle, PageUnavailable, MissingBonnieContext,
+    bonnie_middleware, dispatch, current_embedding, current_request, current_page,
+    with_bonnie, get_native_app, url_path_for, render_page, attach_page, page_id,
     app_page, app_html, app_page_html, head_content, default_app_page_template,
-    iframe_for, setup!,
+    iframe_for, setup!, on_cleanup!, own!, stats, sweep!,
     figure_page, figure_html, figure_page_html
 
 include("consts.jl")
 include("registry.jl")
-include("connection.jl")
 include("assets.jl")
-include("router.jl")
+include("connection.jl")
 include("context.jl")
+include("router.jl")
 include("middleware.jl")
 include("html.jl")
 include("pages.jl")
 include("safe.jl")
 
 """
-    figure_page(fig; kw...) / figure_html(fig) / figure_page_html(fig)
+    figure_page(fig; kw...) / figure_html([page,] fig) / figure_page_html(fig; kw...)
 
-Makie-figure variants of [`app_page`](@ref)/[`app_html`](@ref)/
-[`app_page_html`](@ref) (mplbed's `figure_page`/`figure_html`), provided by
-the WGLMakie package extension: load WGLMakie to enable them. `Safe.figure_html`
-returns pre-trusted markup like the other `Safe` variants.
+WGLMakie conveniences for the corresponding app helpers. Load WGLMakie to
+activate these methods. Create figures inside an `App` callback when they
+need access to the session for resource ownership.
 """
 function figure_page end
+"""Render a WGLMakie figure as a fragment inside an explicit page scope."""
 function figure_html end
+"""Render a WGLMakie figure as an independent standalone HTML document."""
 function figure_page_html end
 
 """
-    setup!(::Val{framework}; kw...)
+    setup!(Val(:oxygen); app = Oxygen, embedding = Embedding(), manage_routing = true)
 
-Entry point for host-framework integrations (mirror of mplbed's per-framework
-`setup()`), implemented by package extensions. `setup!(Val(:oxygen); ...)`
-will be provided by the Oxygen extension once Oxygen.jl is loaded.
+Register an integration on an Oxygen app module (load Oxygen first). Returns
+an owned handle with `embedding`, `middleware`, and `app` fields. Install
+`handle.middleware` with Oxygen's `serve`; Oxygen's `terminate` closes the
+embedding. `close(handle)` also closes it, without closing the host server.
+Pass an existing embedding to transfer ownership to the integration. Remaining
+keywords construct an embedding when none is supplied. A closed integration
+must be replaced before restarting the server.
 """
-function setup! end
-
 function setup!(::Val{F}; kw...) where {F}
-    if F === :oxygen
-        error("Bonnie's Oxygen integration is provided by a package extension: " *
-              "run `using Oxygen` before calling `setup!(Val(:oxygen))`.")
-    end
-    error("Bonnie has no integration for framework `$(F)`. Available: :oxygen " *
-          "(requires `using Oxygen`).")
+    error(
+        F === :oxygen ? "Load Oxygen before calling setup!(Val(:oxygen))." :
+            "Unknown framework: $(F). Available: :oxygen."
+    )
 end
 
-end # module
+end

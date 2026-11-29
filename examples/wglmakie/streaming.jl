@@ -18,7 +18,7 @@ function streaming_app()
         points = Bonito.Observable(Makie.Point2f[(0, 0)])
         counter = Bonito.Observable(0)
         button = Bonito.Button("increment")
-        Bonito.on(button.value) do _
+        Bonito.on(session, button.value) do _
             counter[] += 1
             LAST_COUNTER[] = counter[]
         end
@@ -30,12 +30,12 @@ function streaming_app()
             length(pts) > 10 && popfirst!(pts)
             points[] = pts
         end
-        Bonito.on(_ -> close(ticker), session.on_close)
+        own!(session, ticker)
 
         fig = Makie.Figure()
         ax = Makie.Axis(fig[1, 1])
         Makie.lines!(ax, points)
-        Bonito.on(_ -> Makie.autolimits!(ax), points)
+        Bonito.on(_ -> Makie.autolimits!(ax), session, points)
 
         return Bonito.DOM.div(Bonito.DOM.h2(counter), button, fig)
     end
@@ -53,10 +53,14 @@ function main(; port = parse(Int, get(ENV, "PORT", "8081")))
     mw = bonnie_middleware(handler)
     server = HTTP.listen!(mw, "127.0.0.1", port)
     @info "Bonnie WGLMakie example running" url = "http://127.0.0.1:$(port)/"
-    return (; server, mw)
+    return (; embedding = mw.embedding, server)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
     handle = main()
-    wait(handle.server)
+    try
+        wait(handle.server)
+    finally
+        foreach(close, handle)
+    end
 end

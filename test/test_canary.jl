@@ -1,136 +1,167 @@
-# Canary test (see plan.md "Trouble areas" #2): renders a slider app through
-# Bonnie's EmbeddedConnection/EmbeddedAssetServer behind bonnie_middleware on
-# a real HTTP.jl server, then exercises the page, asset and websocket routes
-# as a client — including Bonito's connection handshake and an observable
-# update in each direction. If a Bonito release changes the embedding surface
-# (setup_connection, process_message, asset key scheme, message protocol),
-# this is the test that should break first.
-
-@testset "canary: slider app end-to-end" begin
-    last_value = Bonito.Observable(0)
-    slider_value = Ref{Any}(nothing)
-
-    function index(req::HTTP.Request)
-        Bonnie.target_path(req.target) == "/" || return HTTP.Response(404)
-        return app_page(App() do
-            slider = Bonito.Slider(1:10)
-            slider_value[] = slider.value
-            Bonito.on(v -> last_value[] = v, slider.value)
-            return Bonito.DOM.div(slider, Bonito.DOM.div(slider.value))
-        end)
+# Run the same protocol/transport assertions against raw HTTP and Oxygen.
+function adapter_contract(e, base; control = nothing, last_value = nothing)
+    response = HTTP.get(base * "/")
+    @test response.status == 200
+    @test HTTP.header(response, "Cache-Control") == "no-store"
+    root = only(values(e.roots))
+    assets = unique(m.match for m in eachmatch(r"/bonito/assets/[A-Za-z0-9._%-]+", String(response.body)))
+    @test !isempty(assets)
+    for url in assets
+        @test HTTP.get(base * url).status == 200
+        @test isempty(HTTP.head(base * url).body)
     end
-
-    port = 8199
-    # reconnect_window = 0: this testset asserts immediate close-on-disconnect
-    # (the soft-close/reconnect path has its own testset below).
-    mw = bonnie_middleware(index; reconnect_window = 0)
-    server = HTTP.listen!(mw, "127.0.0.1", port)
-    base = "http://127.0.0.1:$port"
-
-    try
-        # Page render through EmbeddedConnection/EmbeddedAssetServer
-        resp = HTTP.get("$base/")
-        body = String(resp.body)
-        @test resp.status == 200
-        @test startswith(body, "<!doctype html>")
-        @test occursin("<script", body)
-        @test occursin("/bonito/assets/", body)
-        @test length(mw.ctx.sessions) == 1
-        session = Bonnie.lookup(mw.ctx.sessions, only(keys(mw.ctx.sessions.entries)))
-        @test occursin(session.id, body)
-        @test session.connection isa EmbeddedConnection
-
-        # Assets are served by the host server under the prefix
-        asset_urls = unique(m.match for m in eachmatch(r"/bonito/assets/[A-Za-z0-9._%-]+", body))
-        @test !isempty(asset_urls)
-        for u in asset_urls
-            @test HTTP.get("$base$u"; status_exception = false).status == 200
-        end
-        @test HTTP.get("$base/bonito/assets/deadbeef-x.js"; status_exception = false).status == 404
-        @test HTTP.get("$base/nope"; status_exception = false).status == 404
-
-        # Websocket handshake + message flow in both directions
-        WebSockets.open("ws://127.0.0.1:$port/bonito/ws/$(session.id)") do ws
-            # client -> server: browser announces JS init done
-            WebSockets.send(ws, client_message(session, Dict{String, Any}(
-                "msg_type" => Bonito.JSDoneLoading,
-                "exception" => "nothing",
-                "session" => session.id,
-            )))
-            @test wait_for(() -> Bonito.isready(session; throw = false))
-            @test isopen(session)
-
-            # client -> server: slider moved in the "browser" updates the
-            # server-side Observable (the interactivity path)
-            obs_id = nothing
-            for (id, entry) in session.session_objects
-                obj = entry isa Bonito.CachedEntry ? entry.object : entry
-                obj === slider_value[] && (obs_id = id)
-            end
-            @test obs_id !== nothing
-            WebSockets.send(ws, client_message(session, Dict{String, Any}(
-                "msg_type" => Bonito.UpdateObservable,
-                "id" => obs_id,
-                "payload" => 7,
-            )))
+    @test HTTP.post(base * "/bonito/assets/x"; status_exception = false).status == 405
+    @test upgrade_rejection(base, "/bonito/ws/missing") == 410
+    ws_url = replace(base, "http" => "ws") * "/bonito/ws/$(root.id)"
+    WebSockets.open(ws_url) do ws
+        initialize_page(ws, root)
+        @test isopen(root)
+        if !isnothing(control)
+            id = only(
+                id for (id, entry) in root.session_objects if
+                    (entry isa Bonito.CachedEntry ? entry.object : entry) === control[]
+            )
+            WebSockets.send(
+                ws, client_message(
+                    root, Dict{String, Any}(
+                        "msg_type" => Bonito.UpdateObservable, "id" => id, "payload" => 7
+                    )
+                )
+            )
             @test wait_for(() -> last_value[] == 7)
-
-            # server -> client: a push down our websocket doesn't throw
-            @test (Bonito.evaljs(session, Bonito.js"console.log('canary test')"); true)
         end
+        Bonito.evaljs(root, Bonito.js"console.log('wire assertion')")
+        bytes = receive_frame(ws)
+        @test bytes isa Vector{UInt8}
+        @test Bonito.deserialize_binary(bytes, root.compression_enabled) isa Bonito.MsgPack.Extension
+        @test ws.maxframesize > 0
+    end
+    @test wait_for(() -> stats(e).sessions == 0)
+    sweep!(e)
+    return @test stats(e).assets == 0
+end
 
-        # Disconnect closes the session and empties the registry
-        @test wait_for(() -> length(mw.ctx.sessions) == 0)
-        @test !isopen(session)
-
-        # Unknown session id: server closes the socket without a session
-        @test length(mw.ctx.sessions) == 0
-        closed_early = try
-            WebSockets.open(ws -> WebSockets.receive(ws), "ws://127.0.0.1:$port/bonito/ws/nope")
-            true   # server closed cleanly -> receive throws or returns on close
-        catch
-            true
-        end
-        @test closed_early
-    finally
-        close(server)
-        close(mw)
+@testset "HTTP adapter contract" begin
+    control, last_value = Ref{Any}(nothing), Ref(0)
+    with_http(; handler = req -> app_page(contract_app(control, last_value)), reconnect_window = 0) do e, base
+        adapter_contract(e, base; control, last_value)
     end
 end
 
-@testset "canary: soft-close reconnect window" begin
-    index(req) = Bonnie.target_path(req.target) == "/" ? app_page(slider_app()) :
-                 HTTP.Response(404)
-    port = free_port()
-    mw = bonnie_middleware(index; reconnect_window = 30)
-    server = HTTP.listen!(mw, "127.0.0.1", port)
+@testset "authorization before handshake and origin policy" begin
+    authorize = (req, id) -> HTTP.header(req, "X-User", "") == "alice"
+    with_http(; authorize) do e, base
+        HTTP.get(base * "/")
+        root = only(values(e.roots))
+        url = replace(base, "http" => "ws") * "/bonito/ws/$(root.id)"
+        @test upgrade_rejection(base, "/bonito/ws/$(root.id)") == 403
+        @test upgrade_rejection(
+            base, "/bonito/ws/$(root.id)";
+            headers = ["X-User" => "alice", "Origin" => "https://other.invalid"]
+        ) == 403
+        WebSockets.open(url; headers = ["X-User" => "alice", "Origin" => base]) do ws
+            initialize_page(ws, root)
+        end
+    end
+end
+
+@testset "reconnect, stale loops, failed transports, and expiry" begin
+    with_http(; reconnect_window = 0.15, sweep_interval = 0.02) do e, base
+        HTTP.get(base * "/")
+        root = only(values(e.roots))
+        url = replace(base, "http" => "ws") * "/bonito/ws/$(root.id)"
+        WebSockets.open(url) do ws
+            initialize_page(ws, root)
+            # A reconnect replaces and closes the old transport. Its stale
+            # finally must not soft-close the new owner.
+            WebSockets.open(url) do newer
+                @test wait_for(() -> isopen(root) && !Bonito.isclosed(root))
+                Bonito.evaljs(root, Bonito.js"console.log('new owner')")
+                @test !isempty(receive_frame(newer))
+                @test root.status != Bonito.SOFT_CLOSED
+            end
+        end
+        @test wait_for(() -> root.status == Bonito.SOFT_CLOSED)
+        WebSockets.open(url) do ws
+            @test wait_for(() -> isopen(root))
+            # Simulate the same forced transport end used for failed writes.
+            server_ws = @atomic root.connection.handler.socket
+            server_ws.close_transport!()
+        end
+        @test wait_for(() -> root.status == Bonito.SOFT_CLOSED)
+        @test wait_for(() -> stats(e).sessions == 0)
+        @test Bonito.isclosed(root)
+        @test upgrade_rejection(base, "/bonito/ws/$(root.id)") == 410
+    end
+end
+
+@testset "manual routing delegates upgrades and unrelated host sockets" begin
+    e = Embedding(asset_grace = 0)
+    hits = Ref(0)
+    host_stream = function (stream)
+        hits[] += 1
+        req = stream.message
+        if Bonnie.target_path(req.target) == "/host-ws"
+            WebSockets.upgrade(ws -> WebSockets.send(ws, "host"), stream)
+        elseif HTTP.header(req, "X-Allow", "") == "yes"
+            dispatch(e, stream)
+        else
+            HTTP.streamhandler(_ -> HTTP.Response(403))(stream)
+        end
+    end
+    mw = bonnie_middleware(req -> app_page(slider_app()), e; manage_routing = false, stream_handler = host_stream)
+    server = HTTP.listen!(mw, "127.0.0.1", 0)
+    base = "http://127.0.0.1:$(HTTP.port(server))"
     try
-        HTTP.get("http://127.0.0.1:$port/")
-        session = Bonnie.lookup(mw.ctx.sessions, only(keys(mw.ctx.sessions.entries)))
-        ws_url = "ws://127.0.0.1:$port/bonito/ws/$(session.id)"
-
-        # First connection, then drop it: the session is soft-closed but
-        # stays registered for the reconnect window.
-        WebSockets.open(ws_url) do ws
-            WebSockets.send(ws, client_message(session, Dict{String, Any}(
-                "msg_type" => Bonito.JSDoneLoading,
-                "exception" => "nothing",
-                "session" => session.id,
-            )))
-            wait_for(() -> Bonito.isready(session; throw = false))
+        mw(HTTP.Request("GET", "/"))
+        root = only(values(e.roots))
+        url = replace(base, "http" => "ws") * "/bonito/ws/$(root.id)"
+        @test upgrade_rejection(base, "/bonito/ws/$(root.id)") == 403
+        WebSockets.open(url; headers = ["X-Allow" => "yes"]) do ws
+            initialize_page(ws, root)
         end
-        @test wait_for(() -> session.status == Bonito.SOFT_CLOSED)
-        @test length(mw.ctx.sessions) == 1
-
-        # Reconnect within the window: the same session gets the new socket.
-        WebSockets.open(ws_url) do ws
-            @test wait_for(() -> isopen(session))
-            # Server push down the *new* socket works.
-            @test (Bonito.evaljs(session, Bonito.js"console.log('reconnected')"); true)
+        WebSockets.open(replace(base, "http" => "ws") * "/host-ws") do ws
+            @test WebSockets.receive(ws) == "host"
         end
-        @test wait_for(() -> session.status == Bonito.SOFT_CLOSED)
+        @test hits[] == 3
     finally
+        close(e)
         close(server)
-        close(mw)
+    end
+end
+
+@testset "shutdown closes connected transports and rejects new work" begin
+    with_http() do e, base
+        HTTP.get(base * "/")
+        root = only(values(e.roots))
+        WebSockets.open(replace(base, "http" => "ws") * "/bonito/ws/$(root.id)") do ws
+            initialize_page(ws, root)
+            close(e)
+            @test Bonito.isclosed(root)
+            @test stats(e).sessions == 0
+            @test HTTP.get(base * "/"; status_exception = false).status == 503
+            @test_throws WebSockets.WebSocketError WebSockets.receive(ws)
+        end
+    end
+end
+
+@testset "HTTP configured frame limits" begin
+    with_http(frame_policy_contract; transport = TransportPolicy(maxframesize = 64, maxfragmentation = 8))
+end
+
+@testset "sweep and socket admission are serialized" begin
+    with_http(; session_ttl = 0.02, sweep_interval = 60) do e, base
+        # Hold the session lock to force expiry and socket admission to contend.
+        HTTP.get(base * "/")
+        root = only(values(e.roots))
+        root.closing_time = time() - 1
+        @sync begin
+            Threads.@spawn sweep!(e)
+            Threads.@spawn begin
+                @test upgrade_rejection(base, "/bonito/ws/$(root.id)") == 410
+            end
+        end
+        @test Bonito.isclosed(root)
+        @test stats(e).sessions == 0
     end
 end

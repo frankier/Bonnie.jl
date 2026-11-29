@@ -1,49 +1,41 @@
-# Embedding app fragments in a caller-owned template (mirror of mplbed's
-# embed2_raw.py): two independent apps on one page via app_html +
-# head_content, instead of the app_page one-liner.
-#
-#     julia --project=. examples/http/embed_raw.jl
-
+# Explicit page composition: two apps, one transport, caller-owned template.
 using Bonito, Bonnie, HTTP
 
-function slider_app()
-    return App() do
+const LAST_VALUES = [Bonito.Observable(0), Bonito.Observable(0)]
+function slider_app(index)
+    return App() do session
         slider = Bonito.Slider(1:10)
-        return Bonito.DOM.div(slider, Bonito.DOM.div(slider.value))
+        Bonito.on(session, slider.value) do value
+            LAST_VALUES[index][] = value
+        end
+        Bonito.DOM.div(slider, Bonito.DOM.span(slider.value); id = "app-$index")
     end
 end
-
 function handler(req::HTTP.Request)
-    Bonnie.target_path(req.target) == "/" || return HTTP.Response(404)
-    html = """
-    <!doctype html>
-    <html lang="en">
-    <head>
-    <meta charset="UTF-8">
-    <title>Bonnie embed_raw</title>
-    $(head_content())
-    </head>
-    <body>
-    <h1>Two embedded apps</h1>
-    <p>head_content carries the shared bootstrap; each app is a subsession
-    of one per-page root session sharing a single websocket.</p>
-    $(app_html(slider_app()))
-    <hr>
-    $(app_html(slider_app()))
-    </body>
-    </html>
-    """
-    return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"]; body = html)
+    path = Bonnie.target_path(req.target)
+    path == "/probe" && return HTTP.Response(200, join(getindex.(LAST_VALUES), ","))
+    path == "/" || return HTTP.Response(404)
+    return render_page() do page
+        html = """
+        <!doctype html><html><head><title>Two apps</title></head><body>
+        $(head_content(page))
+        <h1>First app</h1>$(app_html(page, slider_app(1)))
+        <h1>Second app</h1>$(app_html(page, slider_app(2)))
+        </body></html>
+        """
+        HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8", "Cache-Control" => "no-store"]; body = html)
+    end
 end
-
 function main(; port = parse(Int, get(ENV, "PORT", "8081")))
-    mw = bonnie_middleware(handler)
-    server = HTTP.listen!(mw, "127.0.0.1", port)
-    @info "Bonnie example running" url = "http://127.0.0.1:$(port)/"
-    return (; server, mw)
+    embedding = Embedding()
+    server = HTTP.listen!(bonnie_middleware(handler, embedding), "127.0.0.1", port)
+    return (; embedding, server)
 end
-
 if abspath(PROGRAM_FILE) == @__FILE__
     handle = main()
-    wait(handle.server)
+    try
+        wait(handle.server)
+    finally
+        foreach(close, handle)
+    end
 end

@@ -1,169 +1,295 @@
-# Unit tests for the step 2 core: ScopedValue plumbing, url_path_for, the
-# html/pages split, registry TTL sweeping and the request-level sub-router.
-# No server, no browser (the in-process server + websocket roundtrip lives in
-# test_canary.jl).
-
-@testset "context and url_path_for" begin
-    # Outside any Bonnie scope everything context-dependent must throw.
-    @test_throws MissingBonnieContext current_context()
-    @test_throws MissingBonnieContext url_path_for(:ws; session_id = "x")
-    @test_throws MissingBonnieContext app_html(slider_app())
-
-    router = bonnie_router_factory()
-    ctx = BonnieContext(router)
-    with_bonnie(ctx) do
-        @test current_context() === ctx
-        @test url_path_for(:ws; session_id = "abc") == "/bonito/ws/abc"
-        @test url_path_for(:assets; key = "k.js") == "/bonito/assets/k.js"
-        @test url_path_for(:status) == "/bonito/status"
-        @test_throws ArgumentError url_path_for(:nope)
-        @test_throws ArgumentError url_path_for(:ws)                      # missing param
-        @test_throws ArgumentError url_path_for(:ws; session_id = "x", bogus = 1)
-        # Scope inherits into spawned tasks (Bonito render tasks rely on this).
-        @test fetch(Threads.@spawn url_path_for(:status)) == "/bonito/status"
-    end
-    @test_throws MissingBonnieContext current_context()   # scope ended
-    @test get_native_app() === nothing
-
-    # Custom prefix propagates; bad prefixes rejected.
-    ctx2 = BonnieContext(bonnie_router_factory(; prefix = "/custom/bonito"))
-    with_bonnie(() -> @test(url_path_for(:status) == "/custom/bonito/status"), ctx2)
-    @test_throws ArgumentError bonnie_router_factory(; prefix = "nope")
-    @test_throws ArgumentError bonnie_router_factory(; prefix = "/nope/")
-    @test_throws ArgumentError bonnie_router_factory(; prefix = "/")
-end
-
-@testset "app_html / app_page_html / app_page" begin
-    ctx = BonnieContext(bonnie_router_factory(; prefix = "/embed"))
-    with_bonnie(ctx) do
-        @test length(ctx.sessions) == 0
-        frag = app_html(slider_app())
-        @test length(ctx.sessions) == 1
-        session = Bonnie.lookup(ctx.sessions, only(keys(ctx.sessions.entries)))
-        @test occursin(session.id, frag)
-        @test occursin("<script", frag)
-        # Prefix propagates into asset URLs. (The ws URL is interpolated into
-        # the serialized init bundle, not the HTML text — the canary's
-        # websocket roundtrip covers it.)
-        @test occursin("/embed/assets/", frag)
-        @test !occursin("<html", frag)                  # fragment, not a page
-
-        page = app_page_html(slider_app; title = "T<itle")
-        @test length(ctx.sessions) == 2
-        @test startswith(page, "<!doctype html>")
-        @test occursin("<title>T&lt;itle</title>", page)
-        @test occursin("/embed/assets/", page)
-
-        # Custom template receives head/title/body.
-        custom = app_page_html(slider_app();
-            template = (; head, title, body) -> "H:$(head)|T:$(title)|B:$(length(body))")
-        @test startswith(custom, "H:|T:")
-
-        resp = app_page(slider_app(); status = 201)
-        @test resp isa HTTP.Response
-        @test resp.status == 201
-        @test HTTP.header(resp, "Content-Type") == "text/html; charset=utf-8"
-        @test occursin("/embed/assets/", String(resp.body))
-
-        @test Bonnie.Safe.app_html(slider_app()) isa HTML
-        @test head_content() == ""
-        @test iframe_for("/plot"; height = 120) ==
-              "<iframe src=\"/plot\" width=\"100%\" height=\"120\" frameborder=\"0\"></iframe>"
-        @test Bonnie.Safe.iframe_for("/plot") isa HTML
-    end
-    close(ctx.sessions)
-end
-
-@testset "registry lifecycle (CleanupPolicy)" begin
-    # Never-connected session (rendered, browser never called back) is swept
-    # after session_ttl and closed...
-    sessions = Bonnie.SessionRegistry(; session_ttl = 0.3, sweep_interval = 0.1)
-    ctx = BonnieContext(bonnie_router_factory(; sessions))
-    app_html(slider_app(); context = ctx)
-    @test length(sessions) == 1
-    @test !isnothing(sessions.sweeper)
-    session = Bonnie.lookup(sessions, only(keys(sessions.entries)))
-    @test session.status == Bonito.DISPLAYED     # mark_displayed! ran at render
-    @test wait_for(() -> length(sessions) == 0; timeout = 5)
-    @test session.status == Bonito.CLOSED
-    # ...and the sweeper stops itself once the registry empties.
-    @test wait_for(() -> isnothing(sessions.sweeper); timeout = 5)
-    close(sessions)
-
-    # A soft-closed session (ws disconnected) stays registered within the
-    # reconnect window, then is reaped once it passes.
-    sessions = Bonnie.SessionRegistry(; session_ttl = 60, reconnect_window = 0.4,
-                                      sweep_interval = 0.1)
-    ctx = BonnieContext(bonnie_router_factory(; sessions))
-    app_html(slider_app(); context = ctx)
-    session = Bonnie.lookup(sessions, only(keys(sessions.entries)))
-    @test Bonito.allow_soft_close(sessions.cleanup_policy)
-    Bonito.soft_close(session)                   # what disconnect does
-    @test session.status == Bonito.SOFT_CLOSED
-    sleep(0.2)
-    @test length(sessions) == 1                  # still resumable
-    @test wait_for(() -> length(sessions) == 0; timeout = 5)
-    @test session.status == Bonito.CLOSED
-    close(sessions)
-
-    # reconnect_window = 0 disables soft close (disconnect closes at once).
-    @test !Bonito.allow_soft_close(Bonnie.SessionRegistry(; reconnect_window = 0).cleanup_policy)
-end
-
-@testset "registry concurrency" begin
-    sessions = Bonnie.SessionRegistry(; session_ttl = 60)
-    @sync for _ in 1:8
-        Threads.@spawn for _ in 1:50
-            s = Session(EmbeddedConnection(sessions))
-            Bonnie.register!(sessions, s)
-            @test Bonnie.lookup(sessions, s.id) === s
-            Bonnie.remove!(sessions, s.id)
+@testset "configuration, scope, URLs and methods" begin
+    @test_throws MissingBonnieContext current_embedding()
+    @test_throws ArgumentError current_page()
+    @test current_request() === nothing
+    e = Embedding(prefix = "/custom//bonito/", asset_grace = 0)
+    try
+        @test e.prefix == "/custom/bonito"
+        for prefix in ("relative", "/", "/a/../b", "/a/%2f/b", "/a?b", "/a#b")
+            @test_throws ArgumentError Embedding(; prefix)
         end
+        for keyword in (:session_ttl, :reconnect_window, :fragment_ttl, :asset_grace, :sweep_interval)
+            for value in (-1, Inf, NaN)
+                @test_throws ArgumentError Embedding(; keyword => value)
+            end
+        end
+        @test_throws ArgumentError Embedding(sweep_interval = 0)
+        @test_throws ArgumentError TransportPolicy(maxframesize = 0)
+        @test_throws ArgumentError TransportPolicy(maxfragmentation = -1)
+        req = HTTP.Request("GET", "/actual?x=1", ["X-User" => "alice"])
+        with_bonnie(e; request = req, native_app = :host) do
+            @test current_embedding() === e
+            @test current_request() === req
+            @test get_native_app() === :host
+            @test fetch(Threads.@spawn current_embedding()) === e
+            @test url_path_for(:ws; session_id = "a/b ?") == "/custom/bonito/ws/a%2Fb%20%3F"
+            @test url_path_for(:assets; key = "x.js") == "/custom/bonito/assets/x.js"
+            @test_throws ArgumentError url_path_for(:ws)
+            @test_throws ArgumentError url_path_for(:status; bogus = 1)
+            @test_throws ArgumentError url_path_for(:missing)
+            @test_throws ArgumentError app_html(slider_app())
+        end
+        @test_throws MissingBonnieContext current_embedding()
+        @test get_native_app() === nothing
+        @test dispatch(e, HTTP.Request("GET", "/custom/bonitofoo")) === nothing
+        @test dispatch(e, HTTP.Request("GET", e.prefix)).status == 404
+        @test dispatch(e, HTTP.Request("GET", e.prefix * "/status")).status == 404
+        @test dispatch(e, HTTP.Request("POST", e.prefix * "/assets/x")).status == 405
+        @test dispatch(e, HTTP.Request("GET", e.prefix * "/ws/x")).status == 426
+    finally
+        close(e)
     end
-    @test length(sessions) == 0
-    close(sessions)
+    @test stats(e) == (; open = false, sessions = 0, pending = 0, assets = 0, asset_leases = 0, timers = 0)
+    close(e)
+    @test_throws InvalidStateException app_page(slider_app(); embedding = e)
+    @test_throws InvalidStateException with_bonnie(identity, e)
 end
 
-@testset "middleware request-level dispatch" begin
-    hits = Ref(0)
-    mw = bonnie_middleware(; prefix = "/bonito", status_page_auth = req -> HTTP.header(req, "X-Auth") == "letmein") do req
-        hits[] += 1
-        # The app handler runs inside the Bonnie scope.
-        @test current_context() === mw.ctx
-        return HTTP.Response(200, "app")
+@testset "independent documents and explicit composition" begin
+    e = Embedding(asset_grace = 0)
+    other = Embedding(prefix = "/other", asset_grace = 0)
+    try
+        request = HTTP.Request("GET", "/actual?x=1", ["X-User" => "alice"])
+        received = Ref{Any}(nothing)
+        app = App(
+            (session, req) -> begin
+                received[] = req
+                Bonito.DOM.div("real request")
+            end
+        )
+        with_bonnie(e; request) do
+            one = app_page_html(app; title = "T<itle")
+            two = app_page_html(app)
+            @test received[] === request
+            @test occursin("<title>T&lt;itle</title>", one)
+            @test count("Bonito.init_session", one) >= 2
+            @test count("Bonito.init_session", two) >= 2
+            @test stats(e).sessions == 2
+        end
+        saved = Ref{Any}(nothing)
+        render_page(e; request) do page
+            saved[] = page
+            head = head_content(page)
+            @test !isempty(head)
+            @test isempty(head_content(page))
+            first = app_html(page, slider_app())
+            second = app_html(page, slider_app())
+            @test count("Bonito.init_session", head * first * second) >= 3
+            @test length(page.root.children) == 2
+            @test fetch(
+                Threads.@spawn try
+                    app_html(page, slider_app())
+                catch err
+                    err isa ArgumentError
+                end
+            )
+            with_bonnie(other) do
+                @test_throws ArgumentError current_page()
+                app_page(slider_app())
+            end
+            @test current_page() === page
+            @test Bonnie.Safe.app_html(page, slider_app()) isa HTML
+            return head * first * second
+        end
+        @test saved[].request === nothing
+        @test_throws InvalidStateException app_html(saved[], slider_app())
+        @test !isempty(page_id(saved[]))
+        @test stats(other).sessions == 1
+        @test iframe_for("/p?a=1&b=2"; height = 120) ==
+            "<iframe src=\"/p?a=1&amp;b=2\" width=\"100%\" height=\"120\" frameborder=\"0\"></iframe>"
+        @test Bonnie.Safe.iframe_for("/p") isa HTML
+        response = app_page(slider_app(); embedding = e, status = 201, headers = ["X-Test" => "yes"])
+        @test response.status == 201
+        @test HTTP.header(response, "Content-Type") == "text/html; charset=utf-8"
+        @test HTTP.header(response, "Cache-Control") == "no-store"
+    finally
+        close(e)
+        close(other)
     end
-
-    # Outside the prefix: falls through to the app handler.
-    @test String(mw(HTTP.Request("GET", "/")).body) == "app"
-    @test hits[] == 1
-    # Prefix collision rules: /bonitofoo is NOT ours, /bonito (bare) is.
-    @test String(mw(HTTP.Request("GET", "/bonitofoo")).body) == "app"
-    @test mw(HTTP.Request("GET", "/bonito")).status == 404
-
-    # Assets: registered key served, unknown key 404.
-    page = with_bonnie(() -> app_page_html(slider_app()), mw.ctx)
-    asset_path = match(r"/bonito/assets/[A-Za-z0-9._%-]+", page).match
-    @test mw(HTTP.Request("GET", String(asset_path))).status == 200
-    @test mw(HTTP.Request("GET", "/bonito/assets/deadbeef-x.js")).status == 404
-
-    # Websocket route at request level: 426 (needs the stream middleware).
-    @test mw(HTTP.Request("GET", "/bonito/ws/some-session")).status == 426
-
-    # Status page: auth required.
-    @test mw(HTTP.Request("GET", "/bonito/status")).status == 403
-    ok = mw(HTTP.Request("GET", "/bonito/status", ["X-Auth" => "letmein"]))
-    @test ok.status == 200
-    @test occursin("sessions: 1", String(ok.body))
-
-    # Status page disabled entirely without an auth callable.
-    mw2 = bonnie_middleware(req -> HTTP.Response(200))
-    @test mw2(HTTP.Request("GET", "/bonito/status")).status == 404
-
-    close(mw)
-    close(mw2)
 end
 
-@testset "setup! stubs" begin
-    @test_throws ErrorException setup!(Val(:oxygen))
-    @test_throws ErrorException setup!(Val(:starlette))
+@testset "render rollback and owned resources" begin
+    e = Embedding(asset_grace = 0)
+    cleaned = Ref(0)
+    global_observable = Bonito.Observable(1)
+    baseline = length(global_observable.listeners)
+    timer = Ref{Any}(nothing)
+    app = App() do session
+        Bonito.on(session, global_observable) do _
+            nothing
+        end
+        on_cleanup!(session) do
+            cleaned[] += 1
+        end
+        timer[] = own!(session, Timer(_ -> nothing, 10; interval = 10))
+        Bonito.DOM.div("resources")
+    end
+    try
+        @test_throws ErrorException app_page_html(
+            app; embedding = e,
+            template = (; kw...) -> error("broken template")
+        )
+        sweep!(e)
+        @test stats(e).sessions == 0
+        @test stats(e).pending == 0
+        @test stats(e).assets == 0
+        @test stats(e).timers == 0
+        @test cleaned[] == 1
+        @test !isopen(timer[])
+        @test length(global_observable.listeners) == baseline
+        @test_throws ErrorException app_page_html(App(() -> error("broken app")); embedding = e)
+        @test stats(e).sessions == 0
+        scope = Ref{Any}(nothing)
+        @test_throws ArgumentError render_page(e) do page
+            scope[] = page
+            "forgot bootstrap"
+        end
+        @test Bonito.isclosed(scope[].root)
+        late = own!(scope[].root, Timer(_ -> nothing, 10))
+        @test !isopen(late)
+        @test_throws ErrorException render_page(e) do page
+            app_html(page, app)
+            close(e)
+            error("closed during render")
+        end
+        @test cleaned[] == 2
+        @test stats(e).assets == 0
+        @test_throws InvalidStateException app_page_html(app; embedding = e)
+    finally
+        close(e)
+    end
+end
+
+@testset "asset leases, grace, and in-flight responses" begin
+    e = Embedding(asset_grace = 0.05)
+    a = Bonnie.EmbeddedAssetServer(e)
+    b = similar(a)
+    asset = Bonito.BinaryAsset(UInt8[1, 2, 3], "application/octet-stream")
+    try
+        url = Bonito.url(a, asset)
+        @test Bonito.url(a, asset) == url
+        @test Bonito.url(b, asset) == url
+        @test stats(e).asset_leases == 2
+        response = dispatch(e, HTTP.Request("GET", url))
+        @test response.body == UInt8[1, 2, 3]
+        head = dispatch(e, HTTP.Request("HEAD", url))
+        @test isempty(head.body)
+        @test HTTP.header(head, "Content-Length") == "3"
+        ranged = dispatch(e, HTTP.Request("GET", url, ["Range" => "bytes=1-2"]))
+        @test ranged.status == 206
+        @test ranged.body == UInt8[2, 3]
+        close(a)
+        close(a)
+        @test stats(e).asset_leases == 1
+        @test dispatch(e, HTTP.Request("GET", url)).status == 200
+        close(b)
+        @test stats(e).asset_leases == 0
+        @test dispatch(e, HTTP.Request("GET", url)).status == 200
+        @test wait_for(() -> (sweep!(e); stats(e).assets == 0))
+        @test dispatch(e, HTTP.Request("GET", url)).status == 404
+        @test response.body == UInt8[1, 2, 3]
+        @test_throws InvalidStateException Bonito.url(a, asset)
+        @test stats(e).timers == 0
+    finally
+        close(e)
+    end
+end
+
+@testset "attachment authorization, rollback, and pending deadlines" begin
+    e = Embedding(
+        fragment_ttl = 0.02, asset_grace = 0,
+        authorize = (req, id) -> req !== nothing && HTTP.header(req, "X-User", "") == "alice"
+    )
+    req = HTTP.Request("GET", "/fragment", ["X-User" => "alice"])
+    page = Ref{Any}(nothing)
+    try
+        render_page(e) do p
+            page[] = p
+            head_content(p)
+        end
+        root = page[].root
+        id = page_id(page[])
+        @test_throws PageUnavailable attach_page(identity, e, id)
+        @test_throws PageUnavailable attach_page(identity, e, "missing"; request = req)
+        @test_throws ErrorException attach_page(e, id; request = req) do p
+            app_html(p, slider_app())
+            error("partial response failed")
+        end
+        @test !Bonito.isclosed(root)
+        @test isempty(root.children)
+        @test stats(e).pending == 0
+        attach_page(e, id; request = req) do p
+            @test isempty(head_content(p))
+            @test !isempty(app_html(p, slider_app()))
+        end
+        # A connected root must not hide an abandoned, never-mounted child.
+        root.status = Bonito.OPEN
+        @test stats(e).pending == 1
+        @test wait_for(() -> (sweep!(e); isempty(root.children)))
+        @test stats(e).sessions == 1
+        @test stats(e).pending == 0
+        attach_page(e, id; request = req) do p
+            app_html(p, slider_app())
+            sub = only(values(root.children))
+            put!(sub.connection_ready, true)
+        end
+        sweep!(e)
+        @test stats(e).pending == 0
+        @test length(root.children) == 1
+        close(root)
+        @test_throws PageUnavailable attach_page(identity, e, id; request = req)
+    finally
+        close(e)
+    end
+end
+
+@testset "TTL, sweeper ownership, and close during admission" begin
+    e = Embedding(session_ttl = 0, sweep_interval = 0.01, asset_grace = 0)
+    try
+        app_page(slider_app(); embedding = e)
+        @test wait_for(() -> stats(e).sessions == 0)
+        @test wait_for(() -> stats(e).timers == 0)
+    finally
+        close(e)
+    end
+    e = Embedding(asset_grace = 0)
+    @sync for _ in 1:8
+        Threads.@spawn for _ in 1:20
+            try
+                app_page(slider_app(); embedding = e)
+            catch err
+                err isa Union{InvalidStateException, PageUnavailable} || rethrow()
+            end
+        end
+        Threads.@spawn close(e)
+    end
+    @test stats(e).sessions == 0
+    @test stats(e).assets == 0
+    @test stats(e).timers == 0
+end
+
+@testset "setup fallback" begin
+    @test_throws ErrorException setup!(Val(:unknown))
+end
+
+@testset "module URLs retain their original immutable bundle" begin
+    e = Embedding(asset_grace = 0)
+    server = Bonnie.EmbeddedAssetServer(e)
+    module_asset = Bonito.Asset(
+        nothing, true, :js, "", "bundle.js", "bundle.js",
+        UInt8[1, 2], Ref("first"), ReentrantLock()
+    )
+    try
+        first = Bonito.url(server, module_asset)
+        module_asset.bundle_data[:] = UInt8[3, 4]
+        module_asset.content_hash[] = "second"
+        second = Bonito.url(server, module_asset)
+        @test first != second
+        @test dispatch(e, HTTP.Request("GET", first)).body == UInt8[1, 2]
+        @test dispatch(e, HTTP.Request("GET", second)).body == UInt8[3, 4]
+        @test occursin("immutable", HTTP.header(dispatch(e, HTTP.Request("GET", first)), "Cache-Control"))
+    finally
+        close(server)
+        close(e)
+    end
 end

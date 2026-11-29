@@ -17,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         julia-version: ['1.11', '1']
+        dependencies: ['current', 'minimum']
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
@@ -24,6 +25,9 @@ jobs:
           version: ${{ matrix.julia-version }}
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Select minimum embedding dependencies
+        if: matrix.dependencies == 'minimum'
+        run: julia --project=. -e 'using Pkg; Pkg.add([PackageSpec(name="Bonito", version="5.3.0"), PackageSpec(name="HTTP", version="2.16.0")])'
       - uses: julia-actions/julia-runtest@v1
 
   # The core package must work without Oxygen installed (it is a weakdep):
@@ -97,9 +101,11 @@ jobs:
       - name: Install Playwright driver and browsers
         if: steps.browsers.outputs.cache-hit != 'true'
         run: |
+          task_scratch="${TMPDIR:-$HOME/.scratch}"
+          mkdir -p "$task_scratch"
           git clone --depth 1 https://github.com/frankier/playwright-julia \
-            "$RUNNER_TEMP/playwright-julia"
-          julia "$RUNNER_TEMP/playwright-julia/bin/install.jl" ${{ matrix.browser }}
+            "$task_scratch/playwright-julia"
+          julia "$task_scratch/playwright-julia/bin/install.jl" ${{ matrix.browser }}
       - uses: julia-actions/julia-runtest@v1
         env:
           BONNIE_E2E: '1'

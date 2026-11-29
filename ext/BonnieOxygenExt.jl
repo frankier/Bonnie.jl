@@ -1,81 +1,59 @@
-# Oxygen.jl integration (mirror of mplbed's integration/quart.py). Oxygen's
-# route-registration API is module-level (`Oxygen.get`/`Oxygen.websocket`
-# register on the calling module's CONTEXT[]), and `Oxygen.instance()` modules
-# carry the same API — so `setup!` takes the module as `app` and covers both
-# the default app and instance mode. Keep this module free of top-level side
-# effects (plan trouble area 8).
-
 module BonnieOxygenExt
 
 using Bonnie, Oxygen, HTTP
-using Bonnie: BonnieContext, BonnieRouter, bonnie_router_factory,
-    serve_asset_response, handle_websocket, status_response,
-    with_bonnie_request, with_native_app
 
-"""
-    setup!(Val(:oxygen); app = Oxygen, prefix = "/bonito", manage_routing = true,
-           router = nothing, kw...) -> handle
-
-Wire Bonnie into an Oxygen app (mirror of mplbed's per-framework `setup()`):
-
-1. **Route registration** (`manage_routing = true`): registers
-   `GET <prefix>/assets/{key}` and `WS <prefix>/ws/{session_id}` through
-   Oxygen's own API so its docs page, metrics and middleware see them
-   (plus `GET <prefix>/status` when `status_page_auth` is given). With
-   `manage_routing = false`, mount `Bonnie.dispatch(handle.router, req)`
-   yourself and register the websocket route manually — the escape hatch
-   for wrapping the routes with auth/instrumentation.
-2. **Middleware**: `handle.middleware` scopes the Bonnie context (and the
-   Oxygen app as native app) around every request so `app_page`/`app_html`/
-   `url_path_for` work in handlers. Install it with
-   `serve(middleware = [handle.middleware])`.
-
-`app` is the Oxygen module to register on — pass an `Oxygen.instance()`
-module for instance mode. Remaining keywords go to
-[`Bonnie.bonnie_router_factory`](@ref).
-
-Returns `(; middleware, context, router, prefix, app)`.
-"""
-function Bonnie.setup!(::Val{:oxygen};
-                       app::Module = Oxygen,
-                       prefix::String = Bonnie.DEFAULT_PREFIX,
-                       router::Union{Nothing, BonnieRouter} = nothing,
-                       manage_routing::Bool = true, kw...)
-    r = isnothing(router) ? bonnie_router_factory(; prefix, kw...) : router
-    ctx = BonnieContext(r)
-    manage_routing && register_routes!(app, ctx)
-    middleware = bonnie_oxygen_middleware(ctx, app)
-    return (; middleware, context = ctx, router = r, prefix = r.prefix, app)
+struct OxygenIntegration{M}
+    embedding::Embedding
+    middleware::M
+    app::Module
 end
+Base.close(i::OxygenIntegration) = close(i.embedding)
+Base.isopen(i::OxygenIntegration) = isopen(i.embedding)
 
-function register_routes!(app::Module, ctx::BonnieContext)
-    # Oxygen performs the websocket upgrade itself for WEBSOCKET routes
-    # (from the stream stashed in req.context), so unlike the raw-HTTP.jl
-    # path no stream-level middleware is needed here (plan trouble area 5).
-    app.websocket(ctx.prefix * "/ws/{session_id}") do ws::HTTP.WebSockets.WebSocket, session_id::String
-        handle_websocket(ctx.sessions, session_id, ws)
-    end
-    app.get(ctx.prefix * "/assets/{key}") do req::HTTP.Request, key::String
-        serve_asset_response(ctx.assets, req, key)
-    end
-    if !isnothing(ctx.router.status_page_auth)
-        app.get((req::HTTP.Request) -> status_response(ctx.router, req), ctx.prefix * "/status")
-    end
-    return
-end
+# Only installation bookkeeping is global. Sessions/resources belong solely
+# to each handle; weak references do not extend their lifetime.
+const INSTALLATIONS = WeakKeyDict{Module, Dict{String, WeakRef}}()
+const INSTALL_LOCK = ReentrantLock()
 
-# Oxygen middleware: handler -> handler, scoping the ScopedValues per request
-# (same body as bonnie_middleware minus the routing, which Oxygen owns).
-function bonnie_oxygen_middleware(ctx::BonnieContext, app::Module)
-    return function (handler)
-        return function (req::HTTP.Request)
-            with_bonnie_request(ctx) do
-                with_native_app(app) do
-                    handler(req)
-                end
-            end
+function Bonnie.setup!(
+        ::Val{:oxygen}; app::Module = Oxygen,
+        embedding::Union{Nothing, Embedding} = nothing,
+        manage_routing::Bool = true, kw...
+    )
+    !isnothing(embedding) && !isempty(kw) && throw(ArgumentError("configure the supplied embedding directly"))
+    e = isnothing(embedding) ? Embedding(; kw...) : embedding
+    Bonnie.check_open(e)
+    scope = handler -> req -> begin
+        isopen(e) || return HTTP.Response(503)
+        with_bonnie(() -> handler(req), e; request = req, native_app = app)
+    end
+    middleware = Oxygen.LifecycleMiddleware(; middleware = scope, on_shutdown = () -> close(e))
+    handle = OxygenIntegration(e, middleware, app)
+    manage_routing || return handle
+    lock(INSTALL_LOCK) do
+        mounts = get!(INSTALLATIONS, app) do
+            Dict{String, WeakRef}()
         end
+        previous = get(mounts, e.prefix, WeakRef(nothing)).value
+        !isnothing(previous) && isopen(previous) &&
+            throw(ArgumentError("a live Bonnie integration already owns $(e.prefix) on this Oxygen app"))
+        # Stream routes use exactly the same upgrade code as raw HTTP, so
+        # authorization, origin checks, and frame limits cannot diverge.
+        handler = function (req::HTTP.Request)
+            if HTTP.WebSockets.isupgrade(req) && !isnothing(Bonnie.websocket_id(e, req))
+                stream = req.context[:stream]
+                dispatch(e, stream; request = req)
+                # Oxygen's outer HTTP.streamhandler still expects a response.
+                # The upgrade/denial has already written to the stream; return
+                # metadata with an EmptyBody so it never writes the body twice.
+                return HTTP.Response(stream.response.status, copy(stream.response.headers); body = HTTP.EmptyBody())
+            end
+            return dispatch(e, req)
+        end
+        app.route(handler, ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"], e.prefix * "/**")
+        mounts[e.prefix] = WeakRef(e)
     end
+    return handle
 end
 
-end # module
+end

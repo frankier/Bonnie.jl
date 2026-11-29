@@ -6,6 +6,7 @@ authors = ["Frankie Robertson <frankier@frankier.name>"]
 [deps]
 Bonito = "824d6782-a2ef-11e9-3a09-e5662e0c26f8"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+URIs = "5c2747f8-b7ea-4ff2-ba2e-563bfd36b1d4"
 
 [weakdeps]
 Oxygen = "df9a0d86-3283-4920-82dc-4555fc0d1d8b"
@@ -21,13 +22,14 @@ Playwright = {url = "https://github.com/frankier/playwright-julia"}
 
 [compat]
 Aqua = "0.8"
-Bonito = "5.1.0"
-HTTP = "2.6"
+Bonito = "~5.3.0"
+HTTP = "2.16"
 Oxygen = "1.11"
 Playwright = "0.1"
 Sockets = "1"
 Test = "1"
-WGLMakie = "0.13"
+WGLMakie = "0.13.17"
+URIs = "1"
 julia = "1.11"
 
 [extras]

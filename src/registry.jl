@@ -1,118 +1,244 @@
-# Registries shared between render time (session/asset creation) and serve
-# time (ws upgrade, asset GET). HTTP.jl handles requests on arbitrary tasks,
-# so both are lock-guarded.
+"""
+    TransportPolicy(; check_origin = nothing, maxframesize = 64 * 1024^2,
+                      maxfragmentation = 1024)
+
+WebSocket policy shared by every adapter. `nothing` uses HTTP's same-origin
+check; provide a callback accepting the handshake request to customize it.
+Limits apply to incoming frames and fragmentation. All limits must be positive.
+"""
+struct TransportPolicy{F}
+    check_origin::F
+    maxframesize::Int
+    maxfragmentation::Int
+end
+function TransportPolicy(;
+        check_origin = nothing, maxframesize::Integer = 64 * 1024^2,
+        maxfragmentation::Integer = 1024
+    )
+    maxframesize > 0 || throw(ArgumentError("maxframesize must be positive"))
+    maxfragmentation > 0 || throw(ArgumentError("maxfragmentation must be positive"))
+    return TransportPolicy(check_origin, Int(maxframesize), Int(maxfragmentation))
+end
+
+mutable struct AssetEntry
+    asset::AbstractAsset
+    references::Int
+    expires::Float64
+end
 
 """
-    SessionRegistry(; cleanup_policy = Bonito.DefaultCleanupPolicy(),
-                    session_ttl = 300.0, reconnect_window = 30.0,
-                    sweep_interval = 15.0)
+    Embedding(; prefix = "/bonito", session_ttl = 300, reconnect_window = 30,
+              fragment_ttl = 60, asset_grace = 5, sweep_interval = 15,
+              cleanup_policy = Bonito.DefaultCleanupPolicy(...),
+              transport = TransportPolicy(), authorize = (request, id) -> true,
+              status_page_auth = nothing)
 
-Lock-guarded map from session id to live `Bonito.Session`. Sessions register
-themselves during render (via `Bonito.setup_connection`) and lifecycle is
-governed by a `Bonito.CleanupPolicy`:
+Owns all sessions, asset leases, and the sweeper for one mount. Times are in
+seconds. `session_ttl` expires pages that never connect; `fragment_ttl` expires
+fragments that never initialize, even on connected pages. Unreferenced assets
+remain available for `asset_grace` to cover late browser fetches.
 
-- a session whose page renders but never connects (tab closed before JS ran,
-  crawlers) is closed once it is older than `session_ttl` seconds;
-- on websocket disconnect the session is **soft-closed** and stays
-  registered for `reconnect_window` seconds so a reconnecting browser
-  (flaky network, laptop sleep) resumes the same session; with
-  `reconnect_window = 0` it is closed immediately instead.
+`authorize(request, page_id)` guards both WebSocket handshakes and attachment
+from later HTTP requests. By default a page ID is a bearer capability. The
+optional status endpoint requires `status_page_auth(request) === true`.
 
-`session_ttl`/`reconnect_window` are conveniences filling in a
-`Bonito.DefaultCleanupPolicy`; pass `cleanup_policy` to override with any
-policy implementing `should_cleanup`/`allow_soft_close`. A sweeper timer
-(started with the first registration, stopped when the registry empties)
-closes sessions `should_cleanup` approves of.
+`close(embedding)` is terminal and idempotent. Registries are private and always
+owned; sharing an embedding shares its lifetime. The host HTTP server remains
+owned by the caller. Use `stats` for monitoring rather than registry access.
 """
-mutable struct SessionRegistry
+mutable struct Embedding
+    const prefix::String
     const lock::ReentrantLock
-    const entries::Dict{String, Session}
+    const roots::Dict{String, Session}
+    const pending::Dict{String, Tuple{Session, Float64}}
+    const leases::Dict{String, Int}
+    const assets::Dict{String, AssetEntry}
     const cleanup_policy::Bonito.CleanupPolicy
+    const session_ttl::Float64
+    const fragment_ttl::Float64
+    const asset_grace::Float64
     const sweep_interval::Float64
+    const transport::TransportPolicy
+    const authorize::Any
+    const status_page_auth::Any
+    const created::Float64
     sweeper::Union{Nothing, Timer}
+    closed::Bool
 end
 
-function SessionRegistry(; session_ttl::Real = 300.0, reconnect_window::Real = 30.0,
-                         cleanup_policy::Bonito.CleanupPolicy =
-                             Bonito.DefaultCleanupPolicy(session_ttl, reconnect_window / 60 / 60),
-                         sweep_interval::Real = 15.0)
-    return SessionRegistry(ReentrantLock(), Dict{String, Session}(),
-                           cleanup_policy, Float64(sweep_interval), nothing)
+function Embedding(;
+        prefix::AbstractString = DEFAULT_PREFIX, session_ttl::Real = 300,
+        reconnect_window::Real = 30, fragment_ttl::Real = 60,
+        asset_grace::Real = 5, sweep_interval::Real = 15,
+        cleanup_policy::Bonito.CleanupPolicy = Bonito.DefaultCleanupPolicy(
+            duration(session_ttl, :session_ttl), duration(reconnect_window, :reconnect_window) / 3600
+        ),
+        transport::TransportPolicy = TransportPolicy(),
+        authorize = (request, id) -> true, status_page_auth = nothing
+    )
+    duration(session_ttl, :session_ttl)
+    duration(reconnect_window, :reconnect_window)
+    return Embedding(
+        normalize_prefix(prefix), ReentrantLock(), Dict{String, Session}(),
+        Dict{String, Tuple{Session, Float64}}(), Dict{String, Int}(), Dict{String, AssetEntry}(),
+        cleanup_policy, duration(session_ttl, :session_ttl), duration(fragment_ttl, :fragment_ttl), duration(asset_grace, :asset_grace),
+        duration(sweep_interval, :sweep_interval; positive = true), transport, authorize,
+        status_page_auth, time(), nothing, false
+    )
 end
 
-function register!(r::SessionRegistry, s::Session)
-    lock(r.lock) do
-        r.entries[s.id] = s
-        ensure_sweeper!(r)
-    end
-    return s
-end
+Base.isopen(e::Embedding) = lock(() -> !e.closed, e.lock)
+check_open(e::Embedding) = isopen(e) || throw(InvalidStateException("embedding is closed", :closed))
+lookup(e::Embedding, id::AbstractString) = lock(() -> get(e.roots, id, nothing), e.lock)
+expired(e::Embedding, root::Session) = Bonito.should_cleanup(e.cleanup_policy, root) ||
+    (!isready(root.connection_ready) && time() - root.closing_time >= e.session_ttl)
 
-lookup(r::SessionRegistry, id::AbstractString) = lock(() -> get(r.entries, id, nothing), r.lock)
-remove!(r::SessionRegistry, id::AbstractString) = lock(() -> delete!(r.entries, id), r.lock)
-Base.length(r::SessionRegistry) = lock(() -> length(r.entries), r.lock)
 
-# Caller must hold r.lock.
-function ensure_sweeper!(r::SessionRegistry)
-    isnothing(r.sweeper) || return
-    r.sweeper = Timer(r.sweep_interval; interval = r.sweep_interval) do _
+# Registry lock is never held while acquiring a session's deletion lock.
+function ensure_sweeper!(e::Embedding)
+    e.closed && return
+    isnothing(e.sweeper) || return
+    return e.sweeper = Timer(e.sweep_interval; interval = e.sweep_interval) do _
         try
-            sweep!(r)
-        catch e
-            @warn "Bonnie session sweeper failed" exception = (e, catch_backtrace())
+            sweep!(e)
+        catch err
+            @warn "Bonnie sweeper failed" exception = (err, catch_backtrace())
         end
+    end
+end
+
+function close_logged(resource)
+    try
+        close(resource)
+    catch err
+        @warn "Bonnie cleanup failed" exception = (err, catch_backtrace())
     end
     return
 end
 
-function sweep!(r::SessionRegistry)
+"""
+    stats(embedding)
+
+Snapshot of open state and counts of root sessions, pending fragments, asset
+entries, active asset leases, and sweep timers. Retiring assets count as entries
+until their grace period ends. Counts are protected by the embedding lock.
+"""
+stats(e::Embedding) = lock(e.lock) do
+    (;
+        open = !e.closed, sessions = length(e.roots), pending = length(e.pending),
+        assets = length(e.assets), asset_leases = sum(a.references for a in values(e.assets); init = 0),
+        timers = isnothing(e.sweeper) ? 0 : 1,
+    )
+end
+
+function unregister!(e::Embedding, root::Session)
+    lock(e.lock) do
+        delete!(e.roots, root.id)
+        delete!(e.leases, root.id)
+        filter!(p -> Bonito.root_session(first(p.second)) !== root, e.pending)
+    end
+    return
+end
+
+"""
+    sweep!(embedding) -> Int
+
+Expire abandoned pages/fragments and release retired assets. Returns the number
+of sessions closed. Safe to call alongside the automatic timer and requests.
+"""
+function sweep!(e::Embedding)
+    roots, pending = lock(e.lock) do
+        (collect(values(e.roots)), collect(values(e.pending)))
+    end
     victims = Session[]
-    lock(r.lock) do
-        for (id, session) in r.entries
-            Bonito.should_cleanup(r.cleanup_policy, session) && push!(victims, session)
-        end
-        for s in victims
-            delete!(r.entries, s.id)
-        end
-        if isempty(r.entries) && !isnothing(r.sweeper)
-            close(r.sweeper)
-            r.sweeper = nothing
+    for root in roots
+        Bonito.lock_unwedged(root.connection.handler; guard = root.deletion_lock) do
+            should_expire = expired(e, root)
+            lock(e.lock) do
+                get(e.roots, root.id, nothing) === root || return
+                get(e.leases, root.id, 0) == 0 || return
+                if should_expire || Bonito.isclosed(root)
+                    delete!(e.roots, root.id)
+                    push!(victims, root)
+                end
+            end
         end
     end
-    # Close outside the lock: Session close cascades into the connection,
-    # which re-enters the registry to deregister itself.
-    for s in victims
-        try
-            close(s)
-        catch e
-            @warn "error closing expired session" session = s.id exception = (e, catch_backtrace())
+    for (sub, expires) in pending
+        root = Bonito.root_session(sub)
+        Bonito.lock_unwedged(root.connection.handler; guard = root.deletion_lock) do
+            lock(e.lock) do
+                haskey(e.pending, sub.id) || return
+                get(e.leases, root.id, 0) == 0 || return
+                if Bonito.isclosed(sub) || isready(sub.connection_ready)
+                    delete!(e.pending, sub.id)
+                elseif time() >= expires
+                    delete!(e.pending, sub.id)
+                    push!(victims, sub)
+                end
+            end
+        end
+    end
+    foreach(close_logged, victims)
+    lock(e.lock) do
+        filter!(p -> p.second.references > 0 || p.second.expires > time(), e.assets)
+        if isempty(e.roots) && isempty(e.pending) && isempty(e.assets) && !isnothing(e.sweeper)
+            close(e.sweeper)
+            e.sweeper = nothing
         end
     end
     return length(victims)
 end
 
-"""
-    close(r::SessionRegistry)
-
-Stop the sweeper and close every remaining session (server shutdown).
-"""
-function Base.close(r::SessionRegistry)
-    sessions = lock(r.lock) do
-        isnothing(r.sweeper) || (close(r.sweeper); r.sweeper = nothing)
-        sessions = collect(values(r.entries))
-        empty!(r.entries)
-        sessions
+function Base.close(e::Embedding)
+    roots = lock(e.lock) do
+        e.closed && return Session[]
+        e.closed = true
+        isnothing(e.sweeper) || close(e.sweeper)
+        e.sweeper = nothing
+        roots = collect(values(e.roots))
+        empty!(e.roots)
+        empty!(e.pending)
+        empty!(e.leases)
+        empty!(e.assets)
+        roots
     end
-    foreach(s -> (try close(s) catch end), sessions)
+    # End transports before acquiring Bonito's teardown locks: a slow peer can
+    # otherwise hold a send (and its deletion lock) indefinitely.
+    for root in roots
+        socket = @atomic root.connection.handler.socket
+        isnothing(socket) || socket.close_transport!()
+    end
+    foreach(close_logged, roots)
     return
 end
 
-struct AssetRegistry
-    lock::ReentrantLock
-    assets::Dict{String, AbstractAsset}
-end
-AssetRegistry() = AssetRegistry(ReentrantLock(), Dict{String, AbstractAsset}())
+"""
+    on_cleanup!(callback, session)
 
-register!(r::AssetRegistry, key::AbstractString, asset::AbstractAsset) =
-    lock(() -> r.assets[key] = asset, r.lock)
-lookup(r::AssetRegistry, key::AbstractString) = lock(() -> get(r.assets, key, nothing), r.lock)
+Run a callback once when the Bonito session closes, or immediately if it is
+already closed. Registration is atomic with session teardown. Use this for
+cooperative cancellation of background tasks. Disconnect during the reconnect
+window does not close the session.
+"""
+function on_cleanup!(f, session::Session)
+    registered = lock(Bonito.root_session(session).deletion_lock) do
+        Bonito.isclosed(session) && return false
+        Bonito.on(_ -> f(), session.on_close)
+        return true
+    end
+    registered || f()
+    return
+end
+
+"""
+    own!(session, resource) -> resource
+
+Close a timer or other closeable resource when the session closes. A resource
+registered after session closure is closed immediately. Observable listeners
+should use Bonito's `on(callback, session, observable)` / `onany` instead.
+"""
+function own!(session::Session, resource)
+    on_cleanup!(() -> close(resource), session)
+    return resource
+end

@@ -1,87 +1,76 @@
-"""
-    EmbeddedConnection <: Bonito.FrontendConnection
-
-Like `Bonito.WebSocketConnection`, but instead of registering a route on a
-`Bonito.Server` it parks itself in Bonnie's session registry and waits for
-the host HTTP.jl server to hand it an upgraded `HTTP.WebSocket`
-(`GET <prefix>/ws/<session-id>`). All context (prefix, registry) is captured
-eagerly at construction — the ws handler runs outside the originating
-request's scope.
-"""
-mutable struct EmbeddedConnection <: FrontendConnection
-    registry::SessionRegistry
-    prefix::String
+mutable struct EmbeddedConnection <: Bonito.AbstractWebsocketConnection
+    embedding::Embedding
     handler::WebSocketHandler
     session::Union{Nothing, Session}
 end
-
-function EmbeddedConnection(registry::SessionRegistry, prefix::String = DEFAULT_PREFIX)
-    return EmbeddedConnection(registry, prefix, WebSocketHandler(), nothing)
-end
-
+EmbeddedConnection(e::Embedding) = EmbeddedConnection(e, WebSocketHandler(), nothing)
 Base.isopen(c::EmbeddedConnection) = isopen(c.handler)
 Base.write(c::EmbeddedConnection, bytes::AbstractVector{UInt8}) = write(c.handler, bytes)
+Bonito.websocket_handlers(c::EmbeddedConnection) = (c.handler,)
 
 function Base.close(c::EmbeddedConnection)
     close(c.handler)
     session = c.session
-    # Break the cycle before cascading: close(session) closes the connection.
     c.session = nothing
     if !isnothing(session)
-        remove!(c.registry, session.id)
-        close(session)
+        unregister!(c.embedding, session)
+        Bonito.isclosed(session) || close(session)
     end
     return
 end
 
 function Bonito.setup_connection(session::Session{EmbeddedConnection})
-    c = session.connection
-    c.session = session
-    register!(c.registry, session)
-    # The JS side (Websocket.js) does proxy_url.replace("http", "ws") and
-    # appends "/<session_id>", so hand it an absolute http(s) URL ending at
-    # our ws mount point, built from window.location at page load.
-    ws_base = c.prefix * "/ws"
+    base = session.connection.embedding.prefix * "/ws"
     return js"""
         $(Bonito.Websocket).then(WS => {
-            const proxy_url = window.location.protocol + "//" + window.location.host + $(ws_base);
-            WS.setup_connection({
-                proxy_url: proxy_url,
-                session_id: $(session.id),
-                compression_enabled: $(session.compression_enabled),
-                query: "",
-                main_connection: true
-            })
+            const proxy_url = window.location.protocol + "//" + window.location.host + $(base);
+            WS.setup_connection({proxy_url, session_id: $(session.id),
+                compression_enabled: $(session.compression_enabled), queries: [""]});
         })
     """
 end
 
-# Called by the host server once it has upgraded GET <prefix>/ws/<session_id>.
-# One receive-loop task per connection keeps per-session message processing
-# naturally serial.
-function handle_websocket(registry::SessionRegistry, session_id::AbstractString, ws::WebSocket)
-    session = lookup(registry, session_id)
-    if isnothing(session)
-        close(ws)
-        return
+function claim_socket!(e::Embedding, session::Session, ws::WebSocket)
+    c = session.connection::EmbeddedConnection
+    return Bonito.lock_unwedged(c.handler; guard = session.deletion_lock) do
+        valid = lock(e.lock) do
+            !e.closed && get(e.roots, session.id, nothing) === session
+        end
+        (
+            !valid || Bonito.isclosed(session) || session.closing ||
+                expired(e, session)
+        ) && return false
+        Bonito.install_socket!(c.handler, ws)
+        session.status == Bonito.SOFT_CLOSED && (session.status = Bonito.OPEN)
+        return true
     end
-    connection = session.connection::EmbeddedConnection
+end
+
+function handle_websocket(e::Embedding, id::AbstractString, ws::WebSocket)
+    session = lookup(e, id)
+    (isnothing(session) || !claim_socket!(e, session, ws)) && return ws.close_transport!()
+    handler = session.connection.handler
     try
-        Bonito.run_connection_loop(session, connection.handler, ws)
-    finally
-        # Mirror Bonito's own WebSocketConnection teardown: only the loop
-        # owning the handler's current socket tears down (a stale loop whose
-        # browser already reconnected must not touch the live session), and
-        # with a soft-close window the session stays registered so a
-        # reconnect within the window resumes it; the registry sweeper reaps
-        # it via should_cleanup once the window passes.
-        if Bonito.is_current_socket(connection.handler, ws)
-            if Bonito.allow_soft_close(registry.cleanup_policy)
-                Bonito.soft_close(session)
-            else
-                remove!(registry, session.id)
-                close(session)
+        # Bonnie arbitrates registry admission; Bonito owns transport handover,
+        # failed-write identity, and bounded sequential message processing.
+        while Bonito.is_current_socket(handler, ws) && isopen(handler)
+            bytes = Bonito.safe_read(ws)
+            isnothing(bytes) && break
+            Bonito.is_current_socket(handler, ws) || break
+            try
+                put!(session.inbox, bytes)
+            catch err
+                err isa InvalidStateException || rethrow()
+                break
             end
+        end
+    finally
+        ws.close_transport!()
+        condition() = Bonito.is_current_socket(handler, ws) && !isopen(handler)
+        if Bonito.allow_soft_close(e.cleanup_policy)
+            Bonito.soft_close(session; condition)
+        else
+            Bonito.close_root_session(session; condition)
         end
     end
     return

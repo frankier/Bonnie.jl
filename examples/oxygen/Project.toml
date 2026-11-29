@@ -6,4 +6,8 @@ Oxygen = "df9a0d86-3283-4920-82dc-4555fc0d1d8b"
 
 [sources]
 Bonnie = {path = "../.."}
-Oxygen = {url = "https://github.com/frankier/Oxygen.jl", rev = "http-2"}
+
+[compat]
+Oxygen = "1.11"
+Bonito = "~5.3.0"
+HTTP = "2.16"

@@ -1,5 +1,4 @@
-# Template embedding under Oxygen (mirror of mplbed's quart templates
-# example): "/" embeds one app as a fragment in a caller-owned template plus
+# Template embedding under Oxygen: "/" embeds one app as a fragment in a caller-owned template plus
 # a second app through an iframe; "/plot" is the iframed standalone page.
 #
 #     julia --project=. examples/oxygen/templates.jl
@@ -16,24 +15,27 @@ function slider_app()
 end
 
 @get "/" function (req::HTTP.Request)
-    page = """
-    <!doctype html>
-    <html lang="en">
-    <head>
-    <meta charset="UTF-8">
-    <title>Bonnie Oxygen templates</title>
-    $(head_content())
-    </head>
-    <body>
-    <h1>Embedded fragment</h1>
-    $(app_html(slider_app()))
-    <h1>Iframed page</h1>
-    $(iframe_for("/plot"; height = 120))
-    </body>
-    </html>
-    """
-    # `html` is exported by both Oxygen and Bonito, so qualify it.
-    return Oxygen.html(page)
+    return render_page() do page
+        document = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="UTF-8">
+        <title>Bonnie Oxygen templates</title>
+        </head>
+        <body>
+        $(head_content(page))
+        <h1>Embedded fragment</h1>
+        $(app_html(page, slider_app()))
+        <h1>Iframed page</h1>
+        $(iframe_for("/plot"; height = 120))
+        </body>
+        </html>
+        """
+        # `html` is exported by both Oxygen and Bonito, so qualify it.
+        return Oxygen.html(document)
+
+    end
 end
 
 @get "/plot" function (req::HTTP.Request)
@@ -41,13 +43,19 @@ end
 end
 
 function main(; port = parse(Int, get(ENV, "PORT", "8081")))
-    server = serve(; port, middleware = [BONNIE.middleware], async = true,
-                   show_banner = false)
+    server = serve(;
+        port, middleware = [BONNIE.middleware], async = true,
+        show_banner = false, access_log = nothing
+    )
     @info "Bonnie Oxygen example running" url = "http://127.0.0.1:$(port)/"
-    return (; server)
+    return (; integration = BONNIE, server)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
     handle = main()
-    wait(handle.server)
+    try
+        wait(handle.server)
+    finally
+        foreach(close, handle)
+    end
 end

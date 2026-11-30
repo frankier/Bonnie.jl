@@ -1,28 +1,31 @@
 # Examples
 
-All examples live in [`examples/`](https://github.com/frankier/Bonnie.jl/tree/main/examples),
-honour a `PORT` environment variable, and can be either run as scripts or
-`include`d (call `main(; port)` for a closeable handle).
+Examples honor `PORT` and can be run as scripts or included to call `main(; port)`.
+Their returned handles list the embedding/integration before the server so
+`foreach(close, handle)` closes transports before waiting for server drain.
 
-## Raw HTTP.jl (`examples/http/`, run with `--project=.`)
+## Raw HTTP (`--project=.`)
 
-- **`basic.jl`** — one slider app via `app_page`, plus a `/probe` route
-  exposing the last slider value the server saw.
-- **`embed_raw.jl`** — two apps embedded as fragments in a hand-written
-  template via `head_content` + `app_html` (one shared websocket, each app a
-  subsession).
-- **`mount_app.jl`** — `manage_routing = false`: the host owns an
-  `HTTP.Router` and mounts Bonnie's sub-router itself via `Bonnie.dispatch`.
-- **`interactive.jl`** — server push: a `Timer` updates an `Observable` and
-  every connected page follows.
+- `examples/http/basic.jl`: a slider and a server-side probe.
+- `examples/http/embed_raw.jl`: two apps in one explicit page render scope;
+  both independently interactive over one root transport.
+- `examples/http/fragments.jl`: later fetch requests attach through a page ID;
+  replacement disposes the old fragment and its resources. The same server
+  API works with htmx headers and swaps without a Bonnie-specific adapter.
+- `examples/http/mount_app.jl`: host-owned stream routing, with all Bonnie
+  interception disabled in the middleware.
+- `examples/http/interactive.jl`: a shared server timer, using `bind_global`
+  to tie page subscriptions to their sessions.
 
-## Oxygen (`examples/oxygen/`, run with `--project=examples/oxygen`)
+## Oxygen (`--project=examples/oxygen`)
 
-- **`basic.jl`** — `setup!(Val(:oxygen))` + `app_page` + `/probe`.
-- **`templates.jl`** — fragment embedding and `iframe_for` under Oxygen.
+- `basic.jl`: lifecycle integration, a slider, and a probe.
+- `templates.jl`: explicit fragment composition plus an independent iframe.
 
-## WGLMakie (`examples/wglmakie/`, run with `--project=examples/wglmakie`)
+Oxygen 1.11 is a registered dependency; no fork is needed.
 
-- **`streaming.jl`** — a figure with both interactivity (button-driven
-  counter) and 1 Hz server push into a lines plot; the per-session ticker is
-  tied to `session.on_close`.
+## WGLMakie (`--project=examples/wglmakie`)
+
+`streaming.jl` creates a figure and a timer in an app callback. `own!` closes
+the timer and session-aware listeners are deregistered on page disposal.
+The browser suite checks canvas rendering and a visible plot change.

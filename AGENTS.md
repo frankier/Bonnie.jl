@@ -9,6 +9,14 @@ built on [HTTP.jl](https://github.com/JuliaWeb/HTTP.jl) (2.x series).
 Follow the patterns already in the codebase rather than inventing new ones.
 Be succinct!
 
+## Documentation
+
+Much of `docs/` and `README.md` is written with LLM assistance. Sections that
+are entirely or almost entirely LLM generated are marked with a robot emoji
+(🤖) — see the "Some docs are machine-generated" note on the docs front page
+(`docs/src/index.md`). `docs/src/internals.md` is currently marked as
+machine-generated.
+
 ## Workflow
 
 Work in a git worktree per task, never directly on `main`:

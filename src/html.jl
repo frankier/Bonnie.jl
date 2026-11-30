@@ -1,101 +1,170 @@
-# HTML rendering (mirror of mplbed's html/impl.py + raw.py): fragments,
-# standalone pages and the head_content hook for template users.
-
-"""
-    bonnie_session(ctx::BonnieContext; title = "Bonnie App") -> Bonito.Session
-
-Fresh `Session` backed by Bonnie's [`EmbeddedConnection`](@ref) and
-[`EmbeddedAssetServer`](@ref); prefix and registries are captured eagerly
-from `ctx` (session callbacks run outside the request's scope).
-"""
-function bonnie_session(ctx::BonnieContext; title::String = "Bonnie App")
-    connection = EmbeddedConnection(ctx.sessions, ctx.prefix)
-    asset_server = EmbeddedAssetServer(ctx.assets, ctx.prefix)
-    return Session(connection; asset_server = asset_server, title = title)
-end
-
 render_dom(dom) = sprint(io -> show(io, MIME"text/html"(), dom))
 
-# Lazily create/emit the request's root session (see PageState in
-# context.jl). Returns the root-init HTML the first time, "" afterwards.
-function page_root_html(ctx::BonnieContext, page::PageState)
-    isnothing(page.root) && (page.root = bonnie_session(ctx))
-    page.root_emitted && return ""
-    page.root_emitted = true
-    # An empty root app: emits the BonitoLib import, the websocket bootstrap
-    # (setup_connection, which also registers the session) and the root
-    # init_session call — the shared machinery every fragment on the page
-    # plugs into.
-    dom = Bonito.session_dom(page.root, App(nothing))
+function bonnie_session(e::Embedding; title = "Bonnie App")
+    check_open(e)
+    c = EmbeddedConnection(e)
+    root = Session(c; asset_server = EmbeddedAssetServer(e), title)
+    c.session = root
+    try
+        lock(e.lock) do
+            e.closed && throw(InvalidStateException("embedding is closed", :closed))
+            e.roots[root.id] = root
+            e.leases[root.id] = 1
+            ensure_sweeper!(e)
+        end
+    catch
+        close(root)
+        rethrow()
+    end
+    return root
+end
+
+function render_session(session::Session, app::App, request)
+    # Bonito turns rendering errors into error DOM. Treat them as transaction
+    # failures here so their sessions/resources cannot survive a failed response.
+    dom = Bonito.session_dom(session, app; request = something(request, HTTP.Request()))
+    isnothing(session.init_error[]) || throw(session.init_error[])
     html = render_dom(dom)
-    # Sets status = DISPLAYED and stamps closing_time, which is what the
-    # cleanup policy's never-connected timeout keys off (Bonito's own
-    # display paths do this; our render path must too).
-    Bonito.mark_displayed!(page.root)
+    Bonito.isclosed(session) && throw(PageUnavailable(410, session.id))
+    Bonito.mark_displayed!(session)
     return html
 end
 
-"""
-    app_html(app::App; context = current_context()) -> String
-
-HTML fragment for one Bonito app, for embedding in a caller-owned
-template/page; mplbed's `figure_html`. Also callable as
-`app_html(f::Function; kw...)` with `f() -> App`.
-
-Inside a request (`bonnie_middleware` scope) each app renders as a
-**subsession** of one per-page root session that owns the page's websocket —
-Bonito's client keeps a single connection sender per page, so several
-independent root sessions on one page cannot all work. The root's bootstrap
-scripts are emitted by [`head_content`](@ref) if it was called earlier,
-otherwise they are prepended to the first fragment.
-
-Outside any request scope the fragment is a self-contained root session
-(fine for a single app per page).
-"""
-function app_html(app::App; context::BonnieContext = current_context())
-    page = CURRENT_PAGE[]
-    if isnothing(page)
-        session = bonnie_session(context; title = app.title)
-        dom = Bonito.session_dom(session, app)
-        html = render_dom(dom)
-        Bonito.mark_displayed!(session)
-        return html
+function render_scope(f, page::PageHandle)
+    e, root = page.embedding, page.root
+    try
+        result = with(
+            f, CURRENT_PAGE => page, CURRENT_EMBEDDING => e,
+            CURRENT_REQUEST => page.request
+        )
+        check_page(page)
+        # A template that omits the root bootstrap cannot connect. Fail here
+        # instead of retaining an unconnectable page until its TTL expires.
+        page.emitted || throw(ArgumentError("render the page bootstrap with head_content or app_html"))
+        # Deadlines start at handoff, not while later fragments are still
+        # rendering. A slow template must not consume the browser's budget.
+        if !page.attached && root.status == Bonito.DISPLAYED
+            Bonito.mark_displayed!(root)
+        end
+        lock(e.lock) do
+            e.closed && throw(InvalidStateException("embedding is closed", :closed))
+            for sub in page.fragments
+                Bonito.isclosed(sub) || (e.pending[sub.id] = (sub, time() + e.fragment_ttl))
+            end
+        end
+        return result
+    catch
+        foreach(close_logged, page.fragments)
+        lock(e.lock) do
+            foreach(s -> delete!(e.pending, s.id), page.fragments)
+        end
+        page.attached || close_logged(root)
+        rethrow()
+    finally
+        page.active = false
+        page.request = nothing
+        empty!(page.fragments)
+        lock(e.lock) do
+            n = get(e.leases, root.id, 0)
+            n <= 1 ? delete!(e.leases, root.id) : (e.leases[root.id] = n - 1)
+        end
     end
-    root_html = page_root_html(context, page)
+end
+
+"""
+    render_page(callback, embedding = current_embedding(); request = current_request())
+
+Create an independent browser page and call `callback(page)`. All `app_html`
+fragments in this scope share one root/transport. Include `head_content(page)`
+once in a template, or let the first fragment emit it inline. The callback's
+result is returned. Exceptions roll back the whole page, including resources
+and asset leases. Every call creates a new page, even in the same request.
+"""
+function render_page(f, e::Embedding = current_embedding(); request = current_request())
+    root = bonnie_session(e)
+    page = PageHandle(e, root, request, nothing, false, true, false, Session[], current_task())
+    return render_scope(() -> f(page), page)
+end
+
+"""
+    attach_page(callback, embedding, id; request = current_request())
+
+Authorize a later request and render new fragments on an existing page's root
+connection. Returns `callback(page)`. Throws `PageUnavailable` on a missing,
+expired, closed, or unauthorized target; never creates a replacement root.
+On failure only fragments created by this call are closed. Fragments that
+never initialize expire after `fragment_ttl`. Include the page ID in a header
+or form value using the host framework; Bonnie does not prescribe a client.
+"""
+function attach_page(f, e::Embedding, id::AbstractString; request = current_request())
+    root = authorized_root(e, request, id)
+    Bonito.lock_unwedged(root.connection.handler; guard = root.deletion_lock) do
+        lock(e.lock) do
+            (
+                e.closed || get(e.roots, id, nothing) !== root || Bonito.isclosed(root) ||
+                    expired(e, root)
+            ) && throw(PageUnavailable(410, String(id)))
+            e.leases[root.id] = get(e.leases, root.id, 0) + 1
+        end
+    end
+    page = PageHandle(e, root, request, nothing, true, true, true, Session[], current_task())
+    return render_scope(() -> f(page), page)
+end
+
+"""
+    head_content(page = current_page()) -> String
+
+Emit the root bootstrap once per page render scope. Safe to call after body
+fragments have already been rendered (returns empty then). Attached fragments
+reuse their existing root and emit no bootstrap. Put this markup in the body
+or before fragment scripts; it includes structural DOM, not just head tags.
+"""
+function head_content(page::PageHandle = current_page())
+    check_page(page)
+    page.emitted && return ""
+    if isnothing(page.bootstrap)
+        page.bootstrap = render_session(page.root, App(nothing), page.request)
+    end
+    page.emitted = true
+    return page.bootstrap
+end
+
+"""
+    app_html([page,] app::Bonito.App) -> String
+    app_html([page,] callback::Function) -> String
+
+Render a subsession in an explicit `render_page`/`attach_page` scope. The first
+fragment includes root bootstrap unless `head_content` already emitted it.
+Function arguments are Bonito callbacks returning DOM, with optional session
+and request arguments; they are NOT factories returning `App`. The callback
+receives the real host request. Offline rendering receives an empty request.
+"""
+function app_html(page::PageHandle, app::App)
+    check_page(page)
+    root_html = head_content(page)
     sub = Session(page.root)
-    dom = Bonito.session_dom(sub, app)
-    html = render_dom(dom)
-    Bonito.mark_displayed!(sub)
-    return root_html * html
+    push!(page.fragments, sub)
+    try
+        html = render_session(sub, app, page.request)
+        check_page(page)
+        return root_html * html
+    catch
+        close_logged(sub)
+        rethrow()
+    end
 end
-
-app_html(f::Function; kw...) = app_html(App(f); kw...)
-
-"""
-    head_content(; context = current_context()) -> String
-
-The page-level Bonito bootstrap (script imports, websocket setup, root
-session init) that every [`app_html`](@ref) fragment on the page plugs into;
-mplbed's `head_content`. Calling it is optional — the first fragment emits
-the bootstrap itself if it hasn't been placed yet — but templates that embed
-several apps should put it once near the top (browsers relocate the wrapper
-into `<body>` when placed in `<head>`; script order is preserved). Returns
-`""` outside a request scope, where fragments are self-contained.
-"""
-function head_content(; context::Union{Nothing, BonnieContext} = nothing)
-    page = CURRENT_PAGE[]
-    isnothing(page) && return ""
-    return page_root_html(@something(context, current_context()), page)
-end
+app_html(app::App) = app_html(current_page(), app)
+app_html(page::PageHandle, f::Function) = app_html(page, App(f))
+app_html(f::Function) = app_html(current_page(), App(f))
 
 """
     default_app_page_template(; head = "", title = "", body = "") -> String
 
-Minimal standalone HTML page wrapping `body` (typically [`app_html`](@ref)
-output). A `template` keyword with this signature can be passed to
-[`app_page`](@ref)/[`app_page_html`](@ref).
+Minimal standalone document. `head` is the trusted bootstrap, placed in the
+body before the app. `title` is escaped. Custom templates accept the same
+keywords and must include both trusted fragments without escaping them.
 """
-function default_app_page_template(; head::String = "", title::String = "", body::String = "")
+function default_app_page_template(; head::AbstractString = "", title::AbstractString = "", body::AbstractString = "")
     return """
     <!doctype html>
     <html lang="en">
@@ -103,11 +172,8 @@ function default_app_page_template(; head::String = "", title::String = "", body
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>$(escape_html(title))</title>
-    $(head)
     </head>
-    <body>
-    $(body)
-    </body>
+    <body>$(head)$(body)</body>
     </html>
     """
 end
@@ -115,26 +181,27 @@ end
 """
     iframe_for(path; width = "100%", height = "400") -> String
 
-Iframe snippet pointing at a route that serves an [`app_page`](@ref)
-(mplbed's `iframe_for`). `Bonnie.Safe.iframe_for` returns it pre-trusted for
-HTML templating macros.
+Escaped iframe markup for a standalone app route. `Safe.iframe_for` wraps the
+result as trusted HTML for MIME-aware template engines.
 """
 function iframe_for(path::AbstractString; width = "100%", height = "400")
     return "<iframe src=\"$(escape_html(path))\" width=\"$(escape_html(string(width)))\" " *
-           "height=\"$(escape_html(string(height)))\" frameborder=\"0\"></iframe>"
+        "height=\"$(escape_html(string(height)))\" frameborder=\"0\"></iframe>"
 end
 
 """
-    app_page_html(app::App; context = current_context(),
+    app_page_html(app; embedding = current_embedding(), request = current_request(),
                   template = default_app_page_template, title = app.title) -> String
 
-Full standalone HTML page for one Bonito app, as a string.
+Render an independent standalone document. Template errors roll back its entire
+page. Function arguments have the same Bonito callback semantics as `app_html`.
 """
-function app_page_html(app::App; context::BonnieContext = current_context(),
-                       template = default_app_page_template,
-                       title::String = app.title)
-    return template(; head = head_content(; context), title = title,
-                    body = app_html(app; context = context))
+function app_page_html(
+        app::App; embedding::Embedding = current_embedding(), request = current_request(),
+        template = default_app_page_template, title::AbstractString = app.title
+    )
+    return render_page(embedding; request) do page
+        template(; head = head_content(page), title, body = app_html(page, app))
+    end
 end
-
 app_page_html(f::Function; kw...) = app_page_html(App(f); kw...)

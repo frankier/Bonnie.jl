@@ -22,7 +22,7 @@ const LAUNCH_OPTIONS = (;
     args = ["--disable-dev-shm-usage"],
     # WGLMakie's first frame can take longer than Firefox's 10 s slow-script
     # limit, which kills the script and leaves the Bonito spinner up forever
-    # (wgl_issue.md). 0 disables the limit.
+    # 0 disables the limit.
     firefox_user_prefs = Dict("dom.max_script_run_time" => 0),
 )
 
@@ -33,12 +33,12 @@ Launch the configured engine, call `f(browser)` and shut both the browser and
 the Playwright driver down afterwards, exception or not.
 """
 function with_browser(f)
-    playwright() do pw
+    return playwright() do pw
         browser = launch(getfield(pw, e2e_browser()); headless = true, LAUNCH_OPTIONS...)
         try
             f(browser)
         finally
-            close(browser)
+            close!(browser)
         end
     end
 end
@@ -66,14 +66,16 @@ function with_example_page(f, browser, url::AbstractString)
     artifacts = isempty(dir) ? nothing :
         joinpath(dir, replace(url, r"[^A-Za-z0-9]" => "_"))
     artifacts_on = artifacts === nothing ? :failure : :always
-    try
+    return try
         with_page(ctx, url; artifacts, artifacts_on) do page
-            result = f(page)
-            check_clean(page, url)
-            return result
+            try
+                f(page)
+            finally
+                check_clean(page, url)
+            end
         end
     finally
-        close(ctx)
+        close!(ctx)
     end
 end
 

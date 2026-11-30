@@ -11,48 +11,68 @@ reverse-proxy config. Mirrors the structure of
 ```julia
 using HTTP, Bonito, Bonnie
 
+embedding = Embedding()
+
 index(req) = app_page(App() do
     slider = Bonito.Slider(1:10)
     Bonito.DOM.div(slider, Bonito.DOM.div(slider.value))
 end)
 
-server = HTTP.listen!(bonnie_middleware(index), "127.0.0.1", 8080)
-wait(server)
+server = HTTP.listen!(bonnie_middleware(index, embedding), "127.0.0.1", 8080)
+try
+    wait(server)
+finally
+    close(embedding)   # terminal: ends sessions and transports before server drain
+    close(server)
+end
 ```
 
 Also ships an [Oxygen.jl](https://github.com/OxygenFramework/Oxygen.jl)
-integration (`Bonnie.setup!(Val(:oxygen))`, package extension) and
-`figure_page`/`figure_html` for WGLMakie figures. See `docs/` and
-`examples/` for the full story: template embedding (`app_html` +
-`head_content`, multiple apps per page over one websocket), iframes,
-bring-your-own-router, session lifecycle (TTL sweeping +
-soft-close/reconnect via Bonito's `CleanupPolicy`).
+integration (`setup!(Val(:oxygen))`, package extension) and
+`figure_page`/`figure_html` for WGLMakie figures:
+
+```julia
+using Oxygen, Bonito, Bonnie
+
+integration = setup!(Val(:oxygen))
+
+@get "/" req -> app_page(() -> Bonito.Slider(1:10))
+
+serve(middleware = [integration.middleware])   # terminate() closes the integration
+```
+
+For templates, compose explicitly with `render_page`; later partial requests
+attach to the existing page with `attach_page`:
+
+```julia
+render_page(embedding; request = req) do page
+    head = head_content(page)
+    body = app_html(page, app_a()) * app_html(page, app_b())
+    my_template(; head, body, page_id = page_id(page))
+end
+```
+
+See [the guide](docs/src/index.md), [API](docs/src/api.md), and
+[examples](docs/src/examples.md) for authorization, partial updates, manual
+stream routing, transport limits, and ownership. This API intentionally
+replaces the earlier context/router API. HTTP 1.x is not supported. Bonito's
+private embedding interfaces are bounded to the tested 5.3 minor series.
 
 ## Tests
 
 ```sh
-julia --project=. -e 'import Pkg; Pkg.test()'          # unit, canary, Oxygen, smoke
+julia --project=. -e 'using Pkg; Pkg.test()'
+BONNIE_E2E=1 julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=examples/wglmakie test/test_wglmakie.jl
 ```
 
-The browser end-to-end suite is opt-in and drives the `examples/` servers
-through [Playwright.jl](https://github.com/frankier/playwright-julia):
-
-```sh
-git clone https://github.com/frankier/playwright-julia /tmp/playwright-julia
-julia /tmp/playwright-julia/bin/install.jl             # driver + browsers, once
-BONNIE_E2E=1 julia --project=. -e 'import Pkg; Pkg.test()'
-```
-
-Playwright.jl is a test-only dependency, so it is not loadable outside
-`Pkg.test()`; `bin/install.jl` is its standalone entry point and takes an
-engine name (`chromium`, `firefox`) to install just one.
-
-`BONNIE_E2E_BROWSER=firefox` swaps the engine (the lane that can see the
-WGLMakie slow-script kill), `BONNIE_E2E_WGLMAKIE=1` adds the WGLMakie example,
-`BONNIE_E2E_TIMEOUT=<ms>` sets the budget every action and assertion inherits
-(default 15000), and `BONNIE_E2E_ARTIFACTS=<dir>` writes a screenshot, the
-console log and the page errors per page.
+Browser tests use Playwright.jl (a test-only dependency). Install its driver
+and browser using the playwright-julia checkout's `bin/install.jl`; put that
+checkout under `$TMPDIR` or another disk-backed scratch directory. Set
+`BONNIE_E2E_BROWSER=firefox` to select Firefox, `BONNIE_E2E_WGLMAKIE=1` for
+rendered WGLMakie coverage, and `BONNIE_E2E_ARTIFACTS` for diagnostics.
+Artifacts and subprocess logs use disk-backed scratch through `TMPDIR`.
 
 Status: pre-release. Bonito is pinned tightly (canary tests cover the
-non-public embedding surface); Oxygen support currently requires the HTTP 2.x
-fork branch declared in `[sources]`.
+non-public embedding surface); Oxygen 1.11 is a registered dependency, no fork
+needed.

@@ -1,105 +1,113 @@
-# Request-scoped context (mirror of mplbed's ContextVars in asgi.py), carried
-# by Base.ScopedValues. `bonnie_middleware` establishes the scope for every
-# request; tasks spawned inside inherit it (snapshot at task creation), so
-# Bonito tasks spawned during rendering see the right context.
-#
-# Do not read these lazily from long-lived objects: the websocket handler and
-# session callbacks run outside the originating request's scope. Everything a
-# session needs later is captured eagerly into EmbeddedConnection /
-# EmbeddedAssetServer at render time.
-
-using Base.ScopedValues
-
-"""
-    MissingBonnieContext
-
-Thrown by context-dependent calls (`app_page`, `url_path_for`, ...) made
-outside a `bonnie_middleware`/[`with_bonnie`](@ref) scope.
-"""
+"""No embedding is in scope; use `with_bonnie`, middleware, or an explicit embedding."""
 struct MissingBonnieContext <: Exception end
-
-function Base.showerror(io::IO, ::MissingBonnieContext)
-    print(io, "MissingBonnieContext: no Bonnie context is in scope. This call must run " *
-              "inside a request handled by `bonnie_middleware`, or inside " *
-              "`with_bonnie(ctx) do ... end`.")
-end
+Base.showerror(io::IO, ::MissingBonnieContext) =
+    print(io, "No Bonnie embedding in scope. Pass embedding explicitly or use with_bonnie/middleware.")
 
 """
-    BonnieContext
+    PageUnavailable(status, id)
 
-Everything Bonnie needs to render and serve apps: the mount `prefix`, the
-[`BonnieRouter`](@ref) (named routes for [`url_path_for`](@ref)) and the
-session/asset registries. Constructed by `bonnie_middleware` /
-[`bonnie_router_factory`](@ref) and made available to handlers via a
-`ScopedValue`; read it with [`current_context`](@ref).
+An attachment target is absent/expired (410), unauthorized (403), or its
+embedding is closed (503). Catch this in a host route to choose a full-page
+reload or another framework-specific response. Bonnie never silently replaces
+an existing page connection when attachment fails.
 """
-struct BonnieContext
-    prefix::String
-    router::BonnieRouter
-    sessions::SessionRegistry
-    assets::AssetRegistry
+struct PageUnavailable <: Exception
+    status::Int
+    id::String
+end
+Base.showerror(io::IO, e::PageUnavailable) = print(io, "Bonnie page unavailable ($(e.status)): $(e.id)")
+
+"""
+    PageHandle
+
+A render scope passed to `render_page` or `attach_page`. Owns a root session
+(or borrows an existing root for attachment). Render fragments only while its
+callback is active; `page_id` remains usable afterwards. The request reference
+is cleared when the scope finishes. Do not share a page across rendering tasks.
+"""
+mutable struct PageHandle
+    embedding::Embedding
+    root::Session
+    request::Union{Nothing, HTTP.Request}
+    bootstrap::Union{Nothing, String}
+    emitted::Bool
+    active::Bool
+    attached::Bool
+    fragments::Vector{Session}
+    task::Task
 end
 
-BonnieContext(router::BonnieRouter) =
-    BonnieContext(router.prefix, router, router.sessions, router.assets)
-
-const CURRENT_CONTEXT = ScopedValue{Union{BonnieContext, Nothing}}(nothing)
+const CURRENT_EMBEDDING = ScopedValue{Union{Nothing, Embedding}}(nothing)
+const CURRENT_REQUEST = ScopedValue{Union{Nothing, HTTP.Request}}(nothing)
+const CURRENT_PAGE = ScopedValue{Union{Nothing, PageHandle}}(nothing)
 const CURRENT_NATIVE_APP = ScopedValue{Any}(nothing)
 
-# Per-request page state. Bonito's client JS keeps one connection sender per
-# page (`Bonito.on_connection_open` is global), so several independent root
-# sessions on one page fight over it — the last one wins and the others go
-# deaf. The fix is Bonito's own multi-app model: ONE root session per
-# rendered page owning the websocket, with every app on the page a
-# subsession sharing it. The middleware installs a fresh PageState per
-# request; `head_content`/`app_html` lazily create and emit the root.
-mutable struct PageState
-    root::Union{Nothing, Session}
-    root_emitted::Bool
+"""
+    current_embedding() -> Embedding
+
+Current middleware/`with_bonnie` embedding. Throws `MissingBonnieContext` if absent.
+"""
+function current_embedding()
+    e = CURRENT_EMBEDDING[]
+    isnothing(e) && throw(MissingBonnieContext())
+    return e
 end
-PageState() = PageState(nothing, false)
-
-const CURRENT_PAGE = ScopedValue{Union{Nothing, PageState}}(nothing)
-
-# Establish the per-request dynamic scope: context + fresh page state.
-# Shared by bonnie_middleware and the framework-integration middlewares.
-with_bonnie_request(f, ctx::BonnieContext) =
-    with(f, CURRENT_CONTEXT => ctx, CURRENT_PAGE => PageState())
 
 """
-    current_context() -> BonnieContext
+    current_request() -> Union{Nothing, HTTP.Request}
 
-The context established by `bonnie_middleware` for the request in flight.
-Throws [`MissingBonnieContext`](@ref) outside such a scope.
+Host request in the current scope. Offline rendering has no request.
 """
-function current_context()
-    ctx = CURRENT_CONTEXT[]
-    isnothing(ctx) && throw(MissingBonnieContext())
-    return ctx
+current_request() = CURRENT_REQUEST[]
+
+"""
+    current_page() -> PageHandle
+
+Active explicit page render scope. Use `render_page` for template fragments.
+"""
+function current_page()
+    page = CURRENT_PAGE[]
+    isnothing(page) && throw(ArgumentError("app_html/head_content require render_page or attach_page"))
+    check_page(page)
+    return page
+end
+
+function check_page(page::PageHandle)
+    page.active || throw(InvalidStateException("page render scope has finished", :closed))
+    page.task === current_task() || throw(ArgumentError("render a page on its owning task"))
+    check_open(page.embedding)
+    Bonito.isclosed(page.root) && throw(PageUnavailable(410, page.root.id))
+    return
+end
+
+"""
+    with_bonnie(callback, embedding; request = nothing, native_app = nothing)
+
+Establish embedding and request scope without creating a page. This behaves
+identically inside middleware and during offline rendering. Use `render_page`
+for multiple template fragments; standalone `app_page` always creates its own
+independent page. Nested embeddings cannot accidentally reuse an outer page.
+"""
+function with_bonnie(f, e::Embedding; request::Union{Nothing, HTTP.Request} = nothing, native_app = nothing)
+    check_open(e)
+    return with(
+        f, CURRENT_EMBEDDING => e, CURRENT_REQUEST => request,
+        CURRENT_NATIVE_APP => native_app, CURRENT_PAGE => nothing
+    )
 end
 
 """
     get_native_app()
 
-The host framework's app object for the request in flight (e.g. the Oxygen
-context), or `nothing`. Set by framework integrations.
+Host framework app module in the current scope, or `nothing`.
 """
 get_native_app() = CURRENT_NATIVE_APP[]
 
 """
-    with_bonnie(f, ctx::BonnieContext)
+    page_id(page = current_page()) -> String
 
-Run `f()` with `ctx` in scope, as `bonnie_middleware` does per request. Useful
-for rendering outside a request (startup, tests, REPL).
+Opaque root page identifier. Pass it back with later fragment requests and use
+`attach_page` to authorize and resolve it. With default authorization this ID
+is a bearer capability; do not expose it to other users or cache page HTML.
 """
-with_bonnie(f, ctx::BonnieContext) = with(f, CURRENT_CONTEXT => ctx)
-
-with_native_app(f, app) = with(f, CURRENT_NATIVE_APP => app)
-
-"""
-    url_path_for(name::Symbol; params...) -> String
-
-Resolve a named route of the Bonnie sub-router against the current prefix,
-e.g. `url_path_for(:ws; session_id = id)` or `url_path_for(:assets; key = k)`.
-"""
-url_path_for(name::Symbol; params...) = url_path_for(current_context().router, name; params...)
+page_id(page::PageHandle = current_page()) = page.root.id

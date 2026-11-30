@@ -6,24 +6,40 @@ const SLIDER = "input[type=range]"
 
 sliders(target) = locator(target, SLIDER; strict = false)
 
-# Driving before the Bonito websocket is connected is a silent no-op. Bonito
-# publishes the connection on the document's window (`window.Bonito`), so the
-# suite waits for it rather than retrying a blind drive. `target` is a page or
-# a frame: an iframe is its own document with its own connection.
-bonito_ready(target) =
-    wait_for_function(target, "() => window.Bonito?.can_send_to_julia() === true")
+# The root socket can be open while a fragment's payload is still loading.
+# Bonito marks each initialized child "delete" once its callbacks are installed.
+# Checking the currently mounted fragments also covers replacement and iframes.
+const BONITO_READY = """
+(selector) => {
+    const bonito = window.Bonito;
+    if (!bonito?.can_send_to_julia()) return false;
+    const nodes = [...document.querySelectorAll(selector)];
+    return nodes.length > 0 && nodes.every(node => {
+        const state = bonito.Sessions.SESSIONS[node.id]?.[1];
+        return state === 'root' || state === 'delete';
+    });
+}
+"""
+bonito_ready(target; timeout = e2e_timeout()) =
+    wait_for_function(target, BONITO_READY, ".bonito-fragment[id]"; timeout)
 
 # Bonito's Slider is <input type=range> whose index Observable is notified from
 # an 'input' listener; setting the 7th index makes the value 7 for the
 # examples' 1:10 sliders. Playwright's fill() refuses range inputs, so set the
 # value and fire the listener ourselves — one round trip on the locator.
-drive_slider!(target; index = 1, value = 7) = evaluate(
-    nth(sliders(target), index),
-    "(el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }",
-    value,
-)
+function drive_slider!(target; index = 1, value = 7)
+    bonito_ready(target)
+    return evaluate(
+        nth(sliders(target), index),
+        "(el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }",
+        value,
+    )
+end
 
-click_button!(target) = click!(first(locator(target, "button"; strict = false)))
+function click_button!(target; timeout = e2e_timeout())
+    bonito_ready(target; timeout)
+    return click!(first(locator(target, "button"; strict = false)))
+end
 
 # The server-side observable: the example's /probe route reports the value the
 # server received. The predicate is an HTTP call against a server that may
@@ -71,13 +87,24 @@ shows_seven(target) = expect(locator(target, "body"); to_contain_text = "7")
             with_example(spec_by_id("fragments")) do base
                 with_example_page(browser, "$base/") do page
                     bonito_ready(page)
-                    for i in 2:5
-                        click!(locator(page, "#replace"))
-                        expect(locator(page, "#panel"); to_contain_text = "Render $i")
-                        drive_slider!(page)
-                        expect(locator(page, "#panel"); to_contain_text = "7")
-                        @test probes(base, ==("1"))
+                    delayed_payloads = Ref(0)
+                    delay_payload = route -> begin
+                        delayed_payloads[] += 1
+                        # Deliberate network latency exposes the gap between
+                        # mounting the HTML and installing the new listeners.
+                        sleep(1)
+                        continue!(route)
                     end
+                    with_route(page, "**/bonito/assets/**.bin", delay_payload) do
+                        for i in 2:5
+                            click!(locator(page, "#replace"))
+                            expect(locator(page, "#panel"); to_contain_text = "Render $i")
+                            drive_slider!(page)
+                            expect(locator(page, "#panel"); to_contain_text = "7")
+                            @test probes(base, ==("1"))
+                        end
+                    end
+                    @test delayed_payloads[] == 4
                 end
             end
         end
@@ -111,11 +138,11 @@ shows_seven(target) = expect(locator(target, "body"); to_contain_text = "7")
                             locator(page, "canvas"; strict = false);
                             to_have_count = 1, timeout = 60_000
                         )
-                        bonito_ready(page)
+                        bonito_ready(page; timeout = 60_000)
                         canvas = first(locator(page, "canvas"; strict = false))
                         before = screenshot_bytes(canvas)
                         @test length(before) > 1000
-                        click_button!(page)
+                        click_button!(page; timeout = 60_000)
                         @test probes(base, !=("0"); timeout = 60_000)
                         @test retry_until(; timeout = 60_000, on_timeout = :false) do
                             screenshot_bytes(canvas) != before

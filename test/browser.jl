@@ -68,9 +68,11 @@ function with_example_page(f, browser, url::AbstractString)
     artifacts_on = artifacts === nothing ? :failure : :always
     return try
         with_page(ctx, url; artifacts, artifacts_on) do page
-            result = f(page)
-            check_clean(page, url)
-            return result
+            try
+                f(page)
+            finally
+                check_clean(page, url)
+            end
         end
     finally
         close!(ctx)

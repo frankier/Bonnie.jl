@@ -1,15 +1,8 @@
 # API
 
+## Pages and fragments
+
 ```@docs
-Embedding
-TransportPolicy
-stats
-sweep!
-render_page
-attach_page
-PageHandle
-PageUnavailable
-page_id
 app_page
 app_html
 app_page_html
@@ -19,6 +12,27 @@ iframe_for
 figure_page
 figure_html
 figure_page_html
+```
+
+## Embedding and lifecycle
+
+```@docs
+Embedding
+TransportPolicy
+render_page
+attach_page
+PageHandle
+PageUnavailable
+page_id
+stats
+sweep!
+on_cleanup!
+own!
+```
+
+## Middleware, routing and context
+
+```@docs
 bonnie_middleware
 dispatch
 with_bonnie
@@ -28,8 +42,11 @@ current_page
 get_native_app
 url_path_for
 MissingBonnieContext
-on_cleanup!
-own!
 setup!
+```
+
+## Trusted-markup variants
+
+```@docs
 Bonnie.Safe
 ```

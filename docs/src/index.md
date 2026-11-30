@@ -1,85 +1,109 @@
 # Bonnie.jl
 
-Bonnie embeds server-side Bonito apps in HTTP.jl 2.x hosts on the host's port.
-The host owns the HTTP server; an `Embedding` owns the resources behind one
-mount. There is no process-wide Bonito backend configuration.
+Bonnie embeds interactive, server-side [Bonito.jl](https://github.com/SimonDanisch/Bonito.jl)
+apps (including WGLMakie figures) in web applications built on
+[HTTP.jl](https://github.com/JuliaWeb/HTTP.jl) 2.x — **without Bonito opening
+its own port**. The host server serves Bonito's assets and the per-session
+websocket under a prefix (default `/bonito`), so one port, one auth story,
+one reverse-proxy config. It mirrors the structure of
+[mplbed](https://github.com/frankier/mplbed/) (the same idea for matplotlib
+WebAgg figures).
 
-## Ownership and shutdown
+## Some docs are machine-generated
+
+While much of this documentation is human written, some has been written by
+LLMs. Sections which are entirely or almost entirely LLM generated are
+indicated with a Robot emoji: 🤖
+
+## Quickstart: raw HTTP.jl
 
 ```julia
 using HTTP, Bonito, Bonnie
-embedding = Embedding(prefix = "/bonito")
-handler(req) = app_page((session, request) -> Bonito.Slider(1:10))
-server = HTTP.listen!(bonnie_middleware(handler, embedding), "127.0.0.1", 8080)
+
+embedding = Embedding()
+
+function index(req)
+    return app_page(App() do
+        slider = Bonito.Slider(1:10)
+        Bonito.DOM.div(slider, Bonito.DOM.div(slider.value))
+    end)
+end
+
+# Wraps the handler: mounts Bonito's routes at the prefix and scopes the
+# embedding per request. listen! (not serve): the middleware is a stream
+# handler so it can upgrade the /bonito/ws/<session-id> websockets.
+server = HTTP.listen!(bonnie_middleware(index, embedding), "127.0.0.1", 8080)
 try
     wait(server)
 finally
-    close(embedding)
+    close(embedding)   # terminal: ends sessions and transports
     close(server)
 end
 ```
 
-The embedding always owns its private registries, sweeper, sessions, and asset
-leases. Sharing an embedding intentionally shares their lifetime. Middleware
-borrows it and has no independent cleanup operation. Close the embedding
-before waiting for host connections to drain; this also breaks stalled socket
-writes. For graceful service shutdown, first stop admitting application work
-at the host/load balancer. Closing an embedding never closes another server.
-A closed embedding rejects new rendering, attachment, asset registration, and
-WebSocket admission. Create a new embedding to restart.
-
-A page owns one Bonito root session and transport. App fragments are child
-sessions. Session closure disposes callbacks and children and releases asset
-leases. Common JS modules remain available while any live session needs them.
-A response already serving an asset keeps a strong reference; unreferenced
-assets remain fetchable for `asset_grace` seconds before removal.
-
-`stats(embedding)` reports root sessions, pending fragments, assets, leases,
-and the sweep timer. `sweep!` can be called explicitly as well as by the timer.
-
-## Independent documents and template composition
-
-`app_page(app)` returns an HTTP response; `app_page_html(app)` returns a full
-document. Every call creates an independent page, even within one HTTP request.
-The response helper sets `Cache-Control: no-store`; apply this to custom
-template responses too, because page IDs and HTML are specific to a visitor.
+## Quickstart: Oxygen.jl
 
 ```julia
-render_page(embedding; request = req) do page
-    bootstrap = head_content(page)
-    left = app_html(page, app_a())
-    right = app_html(page, app_b())
-    my_template(; head = bootstrap, body = left * right, id = page_id(page))
+using Oxygen, Bonito, Bonnie
+
+integration = Bonnie.setup!(Val(:oxygen))   # registers the asset + websocket routes
+
+@get "/" function (req)
+    app_page(App() do
+        Bonito.Card(Bonito.Slider(1:10))
+    end)
+end
+
+serve(middleware = [integration.middleware])
+```
+
+Pass an `Oxygen.instance()` module as `app` to `setup!` for instance mode.
+Oxygen's `terminate()` closes the integration's embedding; `close(integration)`
+does the same without stopping the server.
+
+## Quickstart: WGLMakie
+
+With WGLMakie loaded, `figure_page`/`figure_html` accept a figure directly:
+
+```julia
+using WGLMakie, Bonnie   # + the HTTP.jl or Oxygen setup above
+
+@get "/plot" function (req)
+    figure_page(WGLMakie.lines(cumsum(randn(100))))
 end
 ```
 
-Include bootstrap before fragment scripts. It contains structural DOM, so put
-it in the body rather than inside the head. If omitted, the first fragment
-includes it inline. Rendering a body before calling `head_content` is safe:
-that later call returns an empty string. Do not discard the first fragment.
+## Embedding in your own templates
 
-`app_html` and `head_content` require an active `render_page` or `attach_page`
-scope. They can omit the explicit page argument within that scope. A handle
-cannot render after its callback returns, or from another task. Nested
-`with_bonnie` scopes clear the outer page, so different embeddings cannot
-silently share a transport. `with_bonnie` itself creates no page.
+`render_page` opens an explicit page scope; `app_html` returns a fragment and
+`head_content` the page-level bootstrap it plugs into. Every app on a page is
+a subsession of one root session sharing a single websocket, so any number of
+apps can coexist:
 
-Any exception from an app or template rolls back the resources created by its
-render scope. Bonito render errors become exceptions at this boundary rather
-than retained interactive error pages. The callback's result is returned;
-exceptions handled inside user code are the user's responsibility.
+```julia
+function index(req)
+    return render_page(embedding; request = req) do page
+        body = """
+        <!doctype html><html><head><title>Two apps</title></head><body>
+        $(head_content(page))
+        <h1>Two apps</h1>
+        $(app_html(page, app_a()))
+        $(app_html(page, app_b()))
+        $(iframe_for("/plot"))
+        </body></html>
+        """
+        return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8",
+                                    "Cache-Control" => "no-store"]; body)
+    end
+end
+```
 
-Function arguments to rendering helpers are Bonito callbacks returning DOM,
-with zero arguments, a session, a typed request, or `(session, request)`.
-For an app factory, call it explicitly: `app_page(make_app())`. The real host
-request reaches the app callback. Offline rendering supplies an empty request.
+`Bonnie.Safe.*` variants return `HTML(...)`-wrapped (pre-trusted) markup for
+templating macros such as HypertextLiteral's `@htl`.
 
-`Safe.app_html`/`Safe.head_content` return Base `HTML` wrappers for MIME-aware
-templates. Engines such as OteraEngine use their own trusted-string types;
-convert Bonnie's generated markup explicitly at that engine boundary. Titles
-and iframe attributes are escaped; head/body markup is trusted.
+## Guide
 
-## Later HTTP requests and partial updates
+### Partial updates with `attach_page`
 
 Initial page rendering can publish `page_id(page)` in a form value or header.
 A subsequent htmx/fetch request resolves it through `attach_page`:
@@ -111,7 +135,7 @@ expired page, or 503 for a closed embedding. Handle this by refreshing the
 whole page or another host-specific response. The identifier is opaque and is
 a bearer capability with the default authorization policy.
 
-## Authorization and transport
+### Authorization and transport
 
 ```julia
 embedding = Embedding(
@@ -137,7 +161,7 @@ use the exact same upgrade implementation and settings. Asset/status routes
 support GET/HEAD; WebSockets require GET; unsupported methods return 405.
 Prefixes are normalized as URL paths and route parameters are escaped.
 
-## Manual routing and stream composition
+### Manual routing and stream composition
 
 ```julia
 host_stream = function(stream)
@@ -155,28 +179,40 @@ returns whether it handled the stream. The request overload returns a response
 or `nothing`, but cannot upgrade a WebSocket and returns 426 for that route.
 The optional `stream_handler` also supports unrelated host WebSockets.
 
-## Oxygen
+### Ownership, lifecycle and shutdown
+
+The host owns the HTTP server; an `Embedding` owns the resources behind one
+mount — its private registries, sweeper, sessions, and asset leases. There is
+no process-wide Bonito backend configuration. Sharing an embedding
+intentionally shares their lifetime. The middleware borrows it and has no
+independent cleanup operation. Closing an embedding never closes another
+server; create a new embedding to restart. A closed embedding rejects new
+rendering, attachment, asset registration, and WebSocket admission.
 
 ```julia
-using Oxygen, Bonito, Bonnie
-integration = setup!(Val(:oxygen); app = Oxygen)
-@get "/" req -> app_page(() -> Bonito.Slider(1:10))
-serve(middleware = [integration.middleware])
+embedding = Embedding(prefix = "/bonito")
+handler(req) = app_page((session, request) -> Bonito.Slider(1:10))
+server = HTTP.listen!(bonnie_middleware(handler, embedding), "127.0.0.1", 8080)
+try
+    wait(server)
+finally
+    close(embedding)   # before waiting for host connections to drain:
+    close(server)       # also breaks stalled socket writes
+end
 ```
 
-The handle owns its embedding. Passing `embedding=...` transfers ownership;
-otherwise remaining keywords construct it. Pass an `@oxidize`/`instance()`
-module as `app` for isolation. The middleware is an Oxygen lifecycle middleware:
-`terminate()` closes the embedding before Oxygen drains its server. Closing
-the returned HTTP server directly does not invoke Oxygen lifecycle hooks;
-use `terminate()` or explicitly `close(integration)` first.
+For graceful service shutdown, first stop admitting application work at the
+host/load balancer, then close the embedding, then drain the server.
 
-Setup rejects a second live integration on the same app and prefix. After
-closure, a new setup replaces those routes. `manage_routing=false` skips route
-registration; register stream routes delegating to `dispatch` yourself. Assets,
-status, and upgrades share core routing, authorization, and transport policy.
+A page owns one Bonito root session and transport. App fragments are child
+sessions. Session closure disposes callbacks and children and releases asset
+leases. Common JS modules remain available while any live session needs them;
+unreferenced assets remain fetchable for `asset_grace` seconds before removal.
 
-## Background work and reconnects
+`stats(embedding)` reports root sessions, pending fragments, assets, leases,
+and the sweep timer. `sweep!` can be called explicitly as well as by the timer.
+
+### Background work and reconnects
 
 ```julia
 App() do session
@@ -204,7 +240,7 @@ A custom Bonito `CleanupPolicy` controls root expiration and soft-close behavior
 the explicit initialization and fragment deadlines remain enforced. Sweeping
 runs every `sweep_interval`, so disposal may lag a deadline by that interval.
 
-## Dependency contract
+### Dependency contract
 
 HTTP 2.x only. Bonito is restricted to the tested 5.3 minor series because its
 session, asset, and transport interfaces include private methods. CI checks
